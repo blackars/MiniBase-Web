@@ -1,6 +1,6 @@
 {
-  "fecha_utc": "2026-12-07",
-  "generado_utc": "2026-12-07T20:50:32.615411+00:00",
+  "fecha_utc": "2026-12-11",
+  "generado_utc": "2026-12-11T00:18:01.303366+00:00",
   "tablas": {
     "collections": 1,
     "miniatures": 709,
@@ -22,5 +22,5 @@
   },
   "total_filas": 12539,
   "nota_embedding": "miniatures.embedding excluido a proposito (vector 512)",
-  "xlsx": "MiniBase_2026-12-07.xlsx"
+  "xlsx": "MiniBase_2026-12-11.xlsx"
 }
