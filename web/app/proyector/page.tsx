@@ -13,6 +13,10 @@ export default function Proyector() {
   const [sel, setSel] = useState<any>(null);
   const [img, setImg] = useState<string>("");
   const [showGrid, setShowGrid] = useState(false);
+  // MB-3: fase/rejilla/tokens vienen de la API (table_state persistido);
+  // localStorage queda solo para calibracion de pantalla y ventana pop.
+  const [phase, setPhase] = useState("");
+  const [tableTokens, setTableTokens] = useState<any[]>([]);
   const [cellCm, setCellCm] = useState(2.5);
   const [zoom, setZoom] = useState(1);
   const [screenWcm, setScreenWcm] = useState(() => {
@@ -56,18 +60,50 @@ export default function Proyector() {
     else setPpcm(0);
   }, [screenWcm]);
 
+  // MB-3: polling del estado de mesa (phase/grid_visible/tokens) cada 1.5 s.
+  useEffect(() => {
+    if (!token) return;
+    let alive = true;
+    async function poll() {
+      try {
+        const r = await fetch(`${API}/api/table/state`, { headers: { Authorization: `Bearer ${token}` } });
+        if (!r.ok || !alive) return;
+        const j = await r.json();
+        setPhase(j.phase || "");
+        setShowGrid(!!j.grid_visible);
+        setTableTokens(Array.isArray(j.tokens) ? j.tokens : []);
+      } catch {}
+    }
+    poll();
+    const t = setInterval(poll, 1500);
+    return () => { alive = false; clearInterval(t); };
+  }, [token]);
+
+  // Toggle local + PATCH a la API (best-effort); el polling refleja el resto.
+  function syncGrid(v: boolean) {
+    setShowGrid(v);
+    if (token) {
+      fetch(`${API}/api/table/state`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ grid_visible: v }),
+      }).catch(() => {});
+    }
+  }
+
   // Tecla G: rejilla ON/OFF (movimiento). No interfiere escribiendo en campos.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const t = (e.target as HTMLElement)?.tagName;
       if ((e.key === "g" || e.key === "G") && !["INPUT", "SELECT", "TEXTAREA"].includes(t)) {
         e.preventDefault();
-        setShowGrid(v => !v);
+        syncGrid(!showGrid);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, showGrid]);
 
   const PXCM_STD = 96 / 2.54; // 96dpi CSS cuando no hay calibracion
   const baseEff = ppcm || PXCM_STD;
@@ -156,7 +192,8 @@ export default function Proyector() {
     <a href="/escenarios" className="text-zinc-400 text-sm">← Scenarios</a>
     <h1 className="text-2xl font-bold mt-2">◉ Projector</h1>
     <p className="text-xs text-zinc-500 mt-1">
-      Detected screens: {screens.length || "API unavailable (use manual fullscreen)"}
+      Table phase (API): <span className="text-zinc-300 font-semibold">{phase || "…"}</span>
+      {" · "}Detected screens: {screens.length || "API unavailable (use manual fullscreen)"}
       {screens.map((s: any, i: number) => (
         <span key={i} className="ml-2">{s.label || `screen ${i + 1}`} {s.isPrimary ? "(primary)" : ""} {s.width}x{s.height}</span>))}
     </p>
@@ -185,7 +222,7 @@ export default function Proyector() {
           <input type="range" min="0.25" max="4" step="0.05" value={zoom} onChange={e => setZoom(Number(e.target.value))}
             className="w-full" /></label>
         <div className="flex gap-2 flex-wrap">
-          <button onClick={() => setShowGrid(!showGrid)}
+          <button onClick={() => syncGrid(!showGrid)}
             className={`text-sm rounded px-3 py-2 font-semibold ${showGrid ? "bg-emerald-400 text-black" : "bg-zinc-800 border border-zinc-700"}`}>
             {showGrid ? "⛶ Grid ON" : "⛶ Grid OFF"}</button>
           <button onClick={openSecond} className="text-sm bg-white text-black rounded px-3 py-2 font-semibold">
@@ -203,6 +240,12 @@ export default function Proyector() {
               Load a scenario image
             </div>)}
           {showGrid && <GridOverlay cellPx={cellPx} color={sel?.grid_color || "#22ff88"} opacity={sel?.grid_opacity ?? 0.6} />}
+          {tableTokens.filter((t: any) => t.visible !== false).map((t: any, i: number) => (
+            <span key={t.id || i} className="absolute pointer-events-none text-lg leading-none"
+              style={{ left: `${(Number(t.x) || 0) * cellPx}px`, top: `${(Number(t.y) || 0) * cellPx}px`,
+                color: t.color || "#fff", textShadow: "0 0 4px #000" }}
+              title={t.label || ""}>{t.emoji || t.label || "●"}</span>
+          ))}
         </div>
         <p className="text-xs text-zinc-500 mt-1">
           {cellPx ? `Real-size cell: ${cellCm} cm = ${cellPx.toFixed(0)} px on this monitor.` : "Calibrate the monitor for exact real size."}

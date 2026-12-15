@@ -129,6 +129,8 @@ agent_tasks > table_state` + módulos `scn_*` (escenarios) + `keepalive_heartbea
 - **Proyector** (`/proyector`): overlay de rejilla a tamaño físico real (calibración
   por ancho de monitor, 96 dpi estimado hasta calibrar), zoom solo a imagen,
   arrastre, tecla G, ventana pop sincronizada por localStorage para 2do monitor.
+  La fase/rejilla/tokens vienen de `GET /api/table/state` por polling (~1,5 s,
+  MB-3); localStorage queda solo para la calibración y la ventana pop.
 - **Keepalive + backups automáticos** (GitHub Actions, ver abajo).
 
 ## Estructura del repo
@@ -138,7 +140,7 @@ MiniBase-Web/
 ├── web/                 # Next.js 14 (app/, lib/, public/)
 ├── api/                 # FastAPI (main.py, routers/, services/, scripts/)
 │   └── scripts/         # keepalive.py, export_backup.py, bulk_upsert_excel.py, ...
-├── supabase/migrations/ # 001_init … 011_search (aplicar en orden en SQL Editor)
+├── supabase/migrations/ # 001_init … 013_table_state_v2 (aplicar en orden en SQL Editor)
 ├── backups/             # Excel + CSV + manifest.json (generado por Actions)
 ├── .github/workflows/   # keepalive.yml (a diario), backup-excel.yml (cada 3 días)
 ├── src/                 # v1 desktop congelada (referencia + migración SQLite)
@@ -163,7 +165,7 @@ Requisitos: Python 3.11+, Node 18+, proyecto Supabase Free, cuenta Cloudinary.
    `002_enable_rls.sql`, `003_paquete_editor.sql`, `004_bulk_keys.sql`,
    `005_token_scenery.sql` (o `005_scenarios_fase1.sql` según rama),
    `006_scenario_grid.sql`, `007_scenarios_modulos.sql`, `008_keepalive.sql`,
-   `009_campos_ia.sql`, `010_embeddings.sql`, `011_search.sql`.
+   `009_campos_ia.sql`, `010_embeddings.sql`, `011_search.sql`, `013_table_state_v2.sql`.
 3. Bootstrap (crea usuario auth + `public.users` + `Mi colección`):
    `python api/scripts/bootstrap_supabase.py tu@email.com`
 4. Carga masiva del Excel real: `python api/scripts/bulk_upsert_excel.py archivo.xlsx`
@@ -204,7 +206,9 @@ repo privado o la variante Drive con service account.
 | POST | `/api/minis/{id}/images/sign` | Firma Cloudinary (`public_id` esperado) |
 | POST | `/api/imports/excel/direct` | Carga masiva directa (multipart + `mapping` JSON) |
 | GET | `/api/agent/search?query=` | Búsqueda híbrida texto+vector (RRF), autenticada y por colección; ver sección «Búsqueda híbrida» |
-| GET/POST | `/api/table/state` | Máquina de estados del proyector |
+| GET/PUT/PATCH/POST | `/api/table/state` | Estado de mesa persistido por colección (MB-3) |
+| POST | `/api/table/reset` | Resetea la mesa a `story` sin tokens (MB-3) |
+| POST/PATCH/DELETE | `/api/table/tokens`, `/api/table/tokens/{id}` | Tokens atómicos de la mesa (MB-3) |
 | GET | `/api/openapi_mcp.json` | Manifiesto de tools para DM agéntico |
 | GET | `/health` | `{"ok":true}` |
 
@@ -245,6 +249,55 @@ item: `mini_id`, `name`, `type`, `tags`, `snippet`, `cover_url`, `score`,
 Tests (sin red ni credenciales, con fakes de Supabase):
 `cd api && python -m pytest -q` (instala antes `pip install -r requirements-dev.txt`).
 
+
+### Estado de mesa — MB-3 (migración `013_table_state_v2.sql`)
+
+El estado del tablero/proyector ya **no vive en un dict global en memoria**:
+se persiste en `public.table_state` (1 fila por `collection_id`, RLS del
+dueño activa desde `001`), con `version` (concurrencia optimista),
+`updated_by`, `scene_id`, `lighting`, `audio` y `projector` (JSONB), check de
+fase ampliado a `story|movement|combat|downtime|ended` (+`narrativa` legacy)
+y trigger de `updated_at`. Dos colecciones nunca comparten estado y reiniciar
+la API no pierde nada si Supabase está configurado (sin Supabase, fallback en
+memoria **keyed por colección**, `api/routers/table.py`).
+
+| Método | Ruta | Qué hace |
+|---|---|---|
+| GET | `/api/table/state` | Estado de la colección del token (ver auth) |
+| PUT | `/api/table/state` | Reemplazo completo. Con `version` que no coincide → `409` con `current_version`; sin `version`, última escritura gana e incrementa |
+| PATCH | `/api/table/state` | Actualización parcial (mismo chequeo de `version` si viene) |
+| POST | `/api/table/state` | Alias legacy (ver compatibilidad) |
+| POST | `/api/table/reset` | Vuelve a `story`, sin tokens |
+| POST/PATCH/DELETE | `/api/table/tokens[/{id}]` | Alta/edición/baja atómica de tokens (reintenta ante conflicto de versión) |
+
+- **Modelo** (`TableStateIn`, `extra="forbid"`): `phase`, `grid_visible`,
+  `tokens`, `scene_id`, `lighting`, `audio`, `projector`, `version?`.
+  `TokenIn`: `id` (se genera si falta), `mini_id`, `actor_id`, `label`,
+  `emoji`, `x`, `y`, `z`, `rot`, `size`, `color`, `visible`, `conditions`.
+  Validación (`422` si falla): máx. 200 tokens, `x`/`y` en 0..200, `label`
+  ≤ 80, color hex (`#RGB`/`#RRGGBB`/`#RRGGBBAA`), ids únicos y estado
+  serializado ≤ 256 KB. `narrativa` se guarda en su forma canónica `story`.
+  Si `grid_visible` no viene en un PUT, se deriva (`phase == "movement"`).
+- **Auth**: con Supabase configurado, las **escrituras siempre exigen Bearer
+  válido (401)** y las lecturas también por defecto. Si
+  `TABLE_PUBLIC_READ=1`, la lectura sin token se permite **solo** con
+  `collection_id` explícito (sin fallback a la primera colección). Si llega
+  `collection_id` junto a un token, debe ser el del usuario (**403** si no).
+  Nunca se usa `get_default_collection()`.
+- **Proyector**: `web/app/proyector/page.tsx` hace polling de
+  `GET /api/table/state` cada ~1,5 s con el token de `mb_session` y refleja
+  `phase`/`grid_visible`/tokens desde la API (tecla G y botón hacen PATCH
+  best-effort). `localStorage` queda solo para calibración de pantalla
+  (`mb_screen_cm`) y la sincronización de la ventana pop (`mb_proj`).
+
+> **Compatibilidad TTRPG-Assistant**: su `POST /api/table/state` con
+> `{phase:"narrativa", grid_visible, tokens:[{nombre, emoji, x, y}], escena}`
+> sigue funcionando: `narrativa`→`story`, `nombre`→`label` (con `id`
+> generado si falta), `escena`→`scene_id` (si es objeto, también queda en
+> `projector.scene`), y sin `grid_visible` se deriva de `phase` como antes.
+> **Ojo**: `MINIBASE_TOKEN` debe ser un **JWT válido de Supabase Auth del
+> dueño de la colección**; un token inventado devuelve `401`. Tests:
+> `api/tests/test_table_state.py`.
 
 ## Despliegue
 
