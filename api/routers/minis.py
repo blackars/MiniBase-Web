@@ -178,6 +178,7 @@ def field_facets(request: Request):
 @router.get("")
 def list_minis(request: Request, collection_id: str = "default", q: str = "",
                type: str = "", tag: str = "", tags: str = "",
+               universe_id: str = "", faction_id: str = "",
                page: int = 1, page_size: int = 24,
                main_color: str = "", secondary_color: str = "", bioform: str = "",
                material: str = "", height_mm: str = "", radius_of_base_mm: str = "",
@@ -208,14 +209,20 @@ def list_minis(request: Request, collection_id: str = "default", q: str = "",
       uid = _optional_uid(request)
       res = _db.sb_list_minis(q=q, ftype=type, tags=tag_list,
                               page=page, page_size=page_size, user_id=uid,
-                              filters=filters, direct=direct)
+                              filters=filters, direct=direct,
+                              universe_id=universe_id or None,
+                              faction_id=faction_id or None)
       return {"collection_id": collection_id, "q": q, "items": res["items"],
               "total": res["total"], "page": page, "page_size": page_size,
               "mode": "supabase"}
     except HTTPException:
       raise
     except Exception as e:
-      print(f"[minis] sb_list fallback: {e}")
+      # Con Supabase configurado, caer al DEMO_STORE vacío disfrazaba el
+      # fallo como "0 piezas" (sin error visible en la web). Mejor 500
+      # explícito: se ve en la UI/log y no se confunde con colección vacía.
+      print(f"[minis] sb_list error: {e}")
+      raise HTTPException(500, f"no se pudo listar la colección: {e}")
   items = list(DEMO_STORE.values())
   if q:
     ql = _norm(q)

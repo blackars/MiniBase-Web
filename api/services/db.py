@@ -404,7 +404,9 @@ def sb_list_minis(q: str = "", ftype: str = "", tags: list | None = None,
                   page: int = 1, page_size: int = 24,
                   user_id: str | None = None,
                   filters: dict | None = None,
-                  direct: dict | None = None) -> dict:
+                  direct: dict | None = None,
+                  universe_id: str | None = None,
+                  faction_id: str | None = None) -> dict:
   """Lista en 2-3 queries con joins embebidos + total. q busca en nombre y story.
   direct = filtros eq sobre columnas de miniatures (size_category...)."""
   wanted = list(tags or [])
@@ -415,9 +417,59 @@ def sb_list_minis(q: str = "", ftype: str = "", tags: list | None = None,
     if not col_id:
       return {"items": [], "total": 0}
     sel = ("*,visual_metadata(*),lore(*),rpg_profile(system,faction),"
-           "miniature_tags(tags(name))")
+           "miniature_tags(tags(name)),miniature_universes(universes(*)),"
+           "miniature_factions(factions(*))")
+    # MB-4 es opcional (migración 012 puede no estar aplicada): si la
+    # relación miniatures<->miniature_universes no existe en el schema
+    # cache (PGRST200/PGRST205), el join tumba TODA la lista. Se sondea una
+    # vez y, si falta, se lista sin los joins MB-4 (como sb_get_mini, que
+    # ya degrada) en vez de propagar el error.
+    _world_ok = True
+    try:
+      sb.table("miniatures").select("id,miniature_universes(miniature_id)") \
+        .limit(1).execute()
+    except Exception as e:
+      _world_ok = False
+      sel = ("*,visual_metadata(*),lore(*),rpg_profile(system,faction),"
+             "miniature_tags(tags(name))")
+      print(f"[minis] joins MB-4 no disponibles, listando sin universo/"
+            f"facción: {str(e)[:160]}")
     query = sb.table("miniatures").select(sel, count="exact") \
       .eq("collection_id", col_id).order("name")
+    # MB-4: filtros por entidad via tablas enlace (MB-4 012).
+    if universe_id or faction_id:
+      if not _world_ok:
+        print("[minis] filtro universo/facción sin tablas MB-4 (012): "
+              "devuelve vacío en vez de romper el listado")
+        return {"items": [], "total": 0}
+      try:
+        from services import world as _w
+      except Exception as e:
+        print(f"[minis] filtro universo/facción sin módulo world: {e}")
+        return {"items": [], "total": 0}
+      _uni_f, _fac_f = universe_id, faction_id
+      # Acepta slug ademas de id (comodo para URLs/enlaces viejos).
+      if _uni_f and not _w.get_universe(sb, col_id, _uni_f):
+        _by_slug = sb.table("universes").select("id").eq("collection_id", col_id) \
+          .eq("slug", _uni_f).limit(1).execute().data or []
+        if _by_slug:
+          _uni_f = _by_slug[0]["id"]
+      if _fac_f and not _w.get_faction_in_collection(sb, col_id, _fac_f):
+        _uni_ids = _w.collection_universe_ids(sb, col_id)
+        _by_slug = sb.table("factions").select("id").eq("slug", _fac_f) \
+          .in_("universe_id", _uni_ids or ["x"]).limit(1).execute().data or [] \
+          if _uni_ids else []
+        if _by_slug:
+          _fac_f = _by_slug[0]["id"]
+      _keep = None
+      if _uni_f:
+        _keep = set(_w.mini_ids_for_universe(sb, _uni_f))
+      if _fac_f:
+        _fids = set(_w.mini_ids_for_faction(sb, _fac_f))
+        _keep = _fids if _keep is None else (_keep & _fids)
+      if not _keep:
+        return {"items": [], "total": 0}
+      query = query.in_("id", list(_keep))
     if ftype:
       query = query.eq("type", ftype)
     for k, v in (direct or {}).items():
