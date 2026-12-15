@@ -17,8 +17,12 @@ sistema está construido para que esos datos **alimenten modelos y agentes de IA
 - **DM agéntico**: la API expone el inventario como herramientas (`list_miniatures`,
   `search_semantic`, `get_dataset`, `spawn_scenario`) vía `GET /api/openapi_mcp.json`,
   para que un narrador automático use solo miniaturas que existen de verdad.
-- **Búsqueda semántica**: columna `embedding vector(512)` + pgvector en
-  `GET /api/agent/search` (p. ej. `?query=dragon`).
+- **Búsqueda híbrida real** (`GET /api/agent/search`, MB-1): texto normalizado
+  (sin tildes) sobre nombre/slug/aliases/lore + vector coseno pgvector
+  (`match_miniatures`, migración `011_search.sql`), fusionados con RRF y
+  aislados por la colección del usuario autenticado (401 sin bearer). Sin
+  embeddings degrada a solo texto (`mode="text"`, `degraded=true`). Detalle
+  en la sección «Búsqueda híbrida» más abajo.
 - **Dataset para visión por computador**: `GET /api/minis/{id}/dataset` devuelve
   multi-vista + `phash` + embedding por miniatura; el endpoint `POST /vision/match`
   (roadmap) reconocerá minis desde la webcam del tablero.
@@ -134,7 +138,7 @@ MiniBase-Web/
 ├── web/                 # Next.js 14 (app/, lib/, public/)
 ├── api/                 # FastAPI (main.py, routers/, services/, scripts/)
 │   └── scripts/         # keepalive.py, export_backup.py, bulk_upsert_excel.py, ...
-├── supabase/migrations/ # 001_init … 008_keepalive (aplicar en orden en SQL Editor)
+├── supabase/migrations/ # 001_init … 011_search (aplicar en orden en SQL Editor)
 ├── backups/             # Excel + CSV + manifest.json (generado por Actions)
 ├── .github/workflows/   # keepalive.yml (a diario), backup-excel.yml (cada 3 días)
 ├── src/                 # v1 desktop congelada (referencia + migración SQLite)
@@ -158,7 +162,8 @@ Requisitos: Python 3.11+, Node 18+, proyecto Supabase Free, cuenta Cloudinary.
 2. Migraciones en Supabase → SQL Editor, en orden: `001_init.sql`,
    `002_enable_rls.sql`, `003_paquete_editor.sql`, `004_bulk_keys.sql`,
    `005_token_scenery.sql` (o `005_scenarios_fase1.sql` según rama),
-   `006_scenario_grid.sql`, `007_scenarios_modulos.sql`, `008_keepalive.sql`.
+   `006_scenario_grid.sql`, `007_scenarios_modulos.sql`, `008_keepalive.sql`,
+   `009_campos_ia.sql`, `010_embeddings.sql`, `011_search.sql`.
 3. Bootstrap (crea usuario auth + `public.users` + `Mi colección`):
    `python api/scripts/bootstrap_supabase.py tu@email.com`
 4. Carga masiva del Excel real: `python api/scripts/bulk_upsert_excel.py archivo.xlsx`
@@ -198,12 +203,48 @@ repo privado o la variante Drive con service account.
 | GET | `/api/minis/{id}/dataset` | Multi-vista + phash + embedding (dataset CV/DM) |
 | POST | `/api/minis/{id}/images/sign` | Firma Cloudinary (`public_id` esperado) |
 | POST | `/api/imports/excel/direct` | Carga masiva directa (multipart + `mapping` JSON) |
-| GET | `/api/agent/search?query=` | Búsqueda semántica pgvector + filtros |
+| GET | `/api/agent/search?query=` | Búsqueda híbrida texto+vector (RRF), autenticada y por colección; ver sección «Búsqueda híbrida» |
 | GET/POST | `/api/table/state` | Máquina de estados del proyector |
 | GET | `/api/openapi_mcp.json` | Manifiesto de tools para DM agéntico |
 | GET | `/health` | `{"ok":true}` |
 
 Swagger local: `http://127.0.0.1:8000/docs`.
+
+### Búsqueda híbrida — `GET /api/agent/search`
+
+Busca **solo en la colección del usuario del Bearer** (con Supabase configurado
+sin token válido devuelve `401`; el `collection_id` del query string se ignora
+como fuente de verdad). Sin Supabase configurado cae a `demo-local`
+(`DEMO_STORE`/`SEEDS`) para desarrollo local.
+
+Flujo: texto (ilike en `name`/`slug` + `lore.story`/`character_origin`, más
+suplemento normalizado en Python para aliases y tildes — el ilike de Postgres
+no quita tildes), vector (embedding de la query vía `services/embeddings.py` +
+RPC `match_miniatures` de `011_search.sql`, similitud ≥ 0.25) y fusión
+**Reciprocal Rank Fusion** (`score = Σ 1/(60+rank)`), deduplicando por mini y
+recuperando las filas completas en una query (`sb_get_minis_by_ids`). Nunca se
+devuelve el vector crudo. Query vacía: favoritas primero, luego recientes.
+
+| Parámetro | Defecto | Nota |
+|---|---|---|
+| `query` | `""` | Vacía = destacadas/recientes de tu colección |
+| `limit` / `offset` | `12` / `0` | `limit` acotado a 50 |
+| `type`, `size_category`, `paint_status`, `grid_cells` | — | Filtros exactos sobre `miniatures` |
+| `tags` (o `tag`) | — | Lista separada por comas (lógica O) |
+| `universe_id`, `faction_id` | — | MB-4: ids/slugs de `universes`/`factions` si la fila trae enlaces; compat: strings viejos siguen mapeando a `rpg_profile.system`/`faction` |
+
+Respuesta: `query`, `items[]`, `total`, `mode`, `degraded`, `took_ms`. Cada
+item: `mini_id`, `name`, `type`, `tags`, `snippet`, `cover_url`, `score`,
+`match` (`text`|`vector`|`hybrid`), `completeness_score`.
+
+- `mode="hybrid"`, `degraded=false`: hay candidatos vectoriales.
+- `mode="text"`, `degraded=true`: sin módulo/proveedor de embeddings, sin RPC
+  (migración 011 no aplicada) o colección aún sin vectores → 200 solo texto.
+- `mode="demo-local"`: Supabase no configurado en este entorno.
+
+Tests (sin red ni credenciales, con fakes de Supabase):
+`cd api && python -m pytest -q` (instala antes `pip install -r requirements-dev.txt`).
+
 
 ## Despliegue
 

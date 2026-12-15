@@ -98,18 +98,216 @@ SEEDS = [
    "completeness_score": 45, "story": "Token reversible"},
 ]
 
-@router.get("/search")
-def search(query: str = "", collection_id: str = "default", limit: int = 12):
-  # Demo-local: busca en DEMO_STORE; con SUPABASE_URL usará pgvector (P3 completo)
+def _norm_query(s: str) -> str:
+  return " ".join(_norm(s or "").split())
+
+def _rrf(text_ids: list, vector_ids: list) -> list[tuple[str, float, str]]:
+  """Reciprocal Rank Fusion: score = Σ 1/(60+rank) por lista (rank desde 1)."""
+  scores: dict[str, float] = {}
+  sources: dict[str, set] = {}
+  for ids, tag in ((text_ids, "text"), (vector_ids, "vector")):
+    for rank, mid in enumerate(ids, start=1):
+      mid = str(mid)
+      scores[mid] = scores.get(mid, 0.0) + 1.0 / (60 + rank)
+      sources.setdefault(mid, set()).add(tag)
+  out = []
+  for mid, score in scores.items():
+    src = sources[mid]
+    match = "hybrid" if len(src) > 1 else next(iter(src))
+    out.append((mid, score, match))
+  out.sort(key=lambda t: -t[1])
+  return out
+
+def _snippet(row: dict, query: str) -> str:
+  q = _norm_query(query)
+  fields = [row.get("story"), row.get("character_origin"), row.get("comment"),
+            row.get("name")]
+  aliases = row.get("aliases") or []
+  if aliases:
+    fields.append(", ".join(str(a) for a in aliases))
+  for f in fields:
+    text = str(f or "").strip()
+    if not text:
+      continue
+    idx = _norm_query(text).find(q) if q else -1
+    if idx < 0:
+      continue
+    start = max(0, idx - 60)
+    end = min(len(text), idx + len(q) + 100)
+    snippet = text[start:end].strip()
+    if start > 0:
+      snippet = "…" + snippet
+    if end < len(text):
+      snippet += "…"
+    return snippet
+  for f in fields:
+    text = str(f or "").strip()
+    if text:
+      return text[:160]
+  return ""
+
+def _matches_filters(row: dict, flt: dict) -> bool:
+  if flt.get("type") and str(row.get("type") or "") != flt["type"]:
+    return False
+  if flt.get("size_category") and str(row.get("size_category") or "") != flt["size_category"]:
+    return False
+  if flt.get("paint_status") and str(row.get("paint_status") or "") != flt["paint_status"]:
+    return False
+  if flt.get("grid_cells") is not None:
+    try:
+      if int(row.get("grid_cells") or 0) != int(flt["grid_cells"]):
+        return False
+    except (TypeError, ValueError):
+      return False
+  # MB-4: universe_id/faction_id son ids de entidad si la fila trae los
+  # enlaces (sb_get_minis_by_ids ya los aplana). Compat: si el valor no es
+  # un id conocido (ej. "D&D"), sigue mapeando a system/faction por texto,
+  # como antes de 012.
+  universe = flt.get("universe_id") or flt.get("system") or ""
+  if universe:
+    uni = row.get("universe")
+    uni_ids = {str(row.get("universe_id") or ""),
+               str(uni.get("id") or "") if isinstance(uni, dict) else "",
+               str(uni.get("slug") or "") if isinstance(uni, dict) else ""}
+    if universe not in uni_ids and \
+        _norm_query(row.get("system")) != _norm_query(universe) and \
+        not (isinstance(uni, dict) and _norm_query(uni.get("name")) == _norm_query(universe)):
+      return False
+  faction = flt.get("faction_id") or flt.get("faction") or ""
+  if faction:
+    fac_ids = {str(row.get("faction_id") or "")}
+    fac_names = set()
+    for f in (row.get("factions") or []):
+      if isinstance(f, dict):
+        fac_ids.add(str(f.get("id") or ""))
+        fac_ids.add(str(f.get("slug") or ""))
+        fac_names.add(_norm_query(f.get("name")))
+      else:
+        fac_names.add(_norm_query(f))
+    if faction not in fac_ids and _norm_query(row.get("faction")) != _norm_query(faction) \
+        and _norm_query(faction) not in fac_names:
+      return False
+  wanted = [_norm_query(t) for t in (flt.get("tags") or []) if _norm_query(t)]
+  if wanted:
+    have = {_norm_query(t) for t in (row.get("tags") or [])}
+    if not any(w in have for w in wanted):
+      return False
+  return True
+
+def _serialize(row: dict, score: float, match: str, query: str) -> dict:
+  try:
+    completeness = int(row.get("completeness_score") or 0)
+  except (TypeError, ValueError):
+    completeness = 0
+  return {
+    "mini_id": str(row.get("id") or row.get("mini_id") or ""),
+    "id": str(row.get("id") or row.get("mini_id") or ""),  # compat contrato previo
+    "name": row.get("name") or "",
+    "type": row.get("type") or "mini",
+    "tags": list(row.get("tags") or []),
+    "snippet": _snippet(row, query),
+    "cover_url": row.get("cover_url"),
+    "score": float(score),
+    "match": match,
+    "completeness_score": completeness,
+  }
+
+def _vector_candidates(_db, col_id: str, query: str, limit: int = 100):
+  """(ids, degraded). Sin módulo de embeddings, sin proveedor o sin RPC
+  (migración 011 no aplicada / sin vectores) degrada a solo texto."""
+  try:
+    from services import embeddings as _emb  # MB-2; puede no existir aún
+    vecs = _emb.embed_texts([query])
+    if not vecs:
+      return [], True
+    ids = _db.sb_vector_candidate_ids(col_id, vecs[0], limit=limit)
+    return ids, not bool(ids)
+  except Exception as e:
+    print(f"[search] vector no disponible, modo texto: {e}")
+    return [], True
+
+def _demo_search(query, flt, limit, offset):
   try:
     from .minis import DEMO_STORE
   except Exception:
     DEMO_STORE = {}
-  items = list(DEMO_STORE.values()) or SEEDS
-  if query:
-    ql = _norm(query)
-    items = [x for x in items if ql in _norm(x.get("name","")) or ql in _norm(x.get("tags",[])) or ql in _norm(x.get("story",""))]
-  return {"query": query, "items": items[:limit], "mode": "demo-local"}
+  rows = list(DEMO_STORE.values()) or list(SEEDS)
+  q = _norm_query(query)
+  if q:
+    def _hit(x):
+      hay = _norm_query(" ".join([str(x.get("name", "")), str(x.get("slug", "")),
+                                  " ".join(map(str, x.get("aliases") or [])),
+                                  " ".join(map(str, x.get("tags") or [])),
+                                  str(x.get("story", "")), str(x.get("character_origin", ""))]))
+      return q in hay
+    rows = [x for x in rows if _hit(x)]
+  rows = [x for x in rows if _matches_filters(x, flt)]
+  total = len(rows)
+  items = [_serialize(x, 1.0 / (60 + i), "text", query)
+           for i, x in enumerate(rows[offset:offset + limit], start=1)]
+  return items, total
+
+@router.get("/search")
+def search(request: Request, query: str = "", collection_id: str = "default",
+           limit: int = 12, offset: int = 0,
+           type: str = "", tags: str = "", tag: str = "",
+           universe_id: str = "", faction_id: str = "", system: str = "", faction: str = "",
+           size_category: str = "", paint_status: str = "", grid_cells: int | None = None):
+  """Búsqueda híbrida real (texto + vector) aislada por colección.
+
+  Con Supabase configurado exige Bearer válido (401 sin token) y busca SOLO en
+  la colección del usuario del token; `collection_id` del query string se
+  acepta por compatibilidad pero se ignora como fuente de verdad. Sin
+  Supabase configurado cae a demo-local (DEMO_STORE/SEEDS). Sin embeddings
+  (módulo/proveedor/RPC no disponibles o colección sin vectores) responde
+  200 con mode="text" y degraded=true. Query vacía: favoritas/recientes."""
+  import time
+  t0 = time.perf_counter()
+  from services import db as _db
+  limit = max(1, min(int(limit or 12), 50))
+  offset = max(0, int(offset or 0))
+  tag_list = [t.strip() for t in (tags.split(",") if tags else ([tag] if tag else [])) if t.strip()]
+  flt = {"type": type, "tags": tag_list, "universe_id": universe_id,
+         "faction_id": faction_id, "system": system, "faction": faction,
+         "size_category": size_category, "paint_status": paint_status,
+         "grid_cells": grid_cells}
+
+  if not _db.is_configured():
+    items, total = _demo_search(query, flt, limit, offset)
+    return {"query": query, "items": items, "mode": "demo-local",
+            "total": total, "degraded": True,
+            "took_ms": round((time.perf_counter() - t0) * 1000, 2)}
+
+  uid = _uid(request)  # 401 sin bearer válido
+  col_id, _ = _db.get_user_collection(uid)
+  candidate_limit = max(100, offset + limit)
+  q_norm = _norm_query(query)
+  if q_norm:
+    try:
+      text_ids = _db.sb_text_candidate_ids(col_id, query, limit=100)
+    except Exception as e:
+      raise HTTPException(500, f"búsqueda de texto falló: {e}")
+    vector_ids, degraded = _vector_candidates(_db, col_id, query, limit=100)
+  else:
+    try:
+      text_ids = _db.sb_browse_ids(col_id, limit=min(candidate_limit, 500))
+    except Exception as e:
+      raise HTTPException(500, f"búsqueda falló: {e}")
+    vector_ids, degraded = [], True
+
+  fused = _rrf([str(i) for i in text_ids], [str(i) for i in vector_ids])
+  rows = _db.sb_get_minis_by_ids([m for m, _, _ in fused],
+                                 user_id=uid, collection_id=col_id)
+  by_id = {str(r.get("id")): r for r in rows}
+  ranked = [(by_id[mid], score, match) for mid, score, match in fused
+            if mid in by_id and _matches_filters(by_id[mid], flt)]
+  total = len(ranked)
+  items = [_serialize(row, score, match, query)
+           for row, score, match in ranked[offset:offset + limit]]
+  return {"query": query, "items": items,
+          "mode": "hybrid" if vector_ids else "text",
+          "total": total, "degraded": bool(degraded),
+          "took_ms": round((time.perf_counter() - t0) * 1000, 2)}
 
 @router.post("/scenario")
 def scenario(payload: dict):

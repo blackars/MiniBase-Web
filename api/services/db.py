@@ -322,6 +322,72 @@ def sb_field_facets(user_id: str | None = None) -> dict:
     return out
   return _with_retry(_op)
 
+_MINI_NESTED = ("visual_metadata", "lore", "rpg_profile", "miniature_tags",
+                "gameplay_usage", "images", "miniature_universes",
+                "miniature_factions")
+
+def _flatten_mini_row(r: dict, drop_embedding: bool = False) -> dict:
+  """Aplana una fila de miniatures con joins embebidos (visual/lore/rpg/tags).
+
+  Misma lógica que usaba sb_list_minis inline; gameplay_usage/images solo
+  se aplanan si vienen en el select. Con drop_embedding=True nunca sale el
+  vector (búsqueda MB-1: el cliente jamás recibe embeddings)."""
+  m = {k: v for k, v in r.items() if k not in _MINI_NESTED}
+  if drop_embedding:
+    m.pop("embedding", None)
+  v = r.get("visual_metadata")
+  if isinstance(v, list):
+    v = v[0] if v else None
+  if v:
+    m.update({k: v.get(k) for k in
+      ("shape", "bioform", "material", "main_color", "secondary_color",
+       "weight_g", "height_mm", "radius_of_base_mm", "diameter_mm", "scale") if v.get(k) is not None})
+  lo_ = r.get("lore")
+  if isinstance(lo_, list):
+    lo_ = lo_[0] if lo_ else None
+  if lo_:
+    m.update({k: lo_.get(k) for k in
+      ("designer", "painted_by", "label", "lore_is_canon", "character_origin", "story", "comment", "year",
+       "code_or_reference", "url") if lo_.get(k) is not None})
+  rp = r.get("rpg_profile")
+  if isinstance(rp, list):
+    rp = rp[0] if rp else None
+  if rp:
+    m["system"] = rp.get("system")
+    m["faction"] = rp.get("faction")
+    if rp.get("role") is not None:
+      m["role"] = rp.get("role")
+  gu = r.get("gameplay_usage")
+  if isinstance(gu, list):
+    gu = gu[0] if gu else None
+  if gu:
+    if gu.get("play_count") is not None:
+      m["play_count"] = gu.get("play_count") or 0
+    if gu.get("is_favorite") is not None:
+      m["is_favorite"] = bool(gu.get("is_favorite"))
+  imgs = r.get("images")
+  if isinstance(imgs, list) and imgs:
+    cover = next((im for im in imgs if im.get("view_type") == "frontal" and im.get("secure_url")),
+                 None) or next((im for im in imgs if im.get("secure_url")), None)
+    if cover:
+      m["cover_url"] = cover.get("secure_url")
+  m["tags"] = [t.get("tags", {}).get("name")
+               for t in (r.get("miniature_tags") or [])
+               if isinstance(t.get("tags"), dict) and t["tags"].get("name")]
+  # MB-4: joins miniature_universes/factions -> objetos en la ficha plana.
+  _mus = [t.get("universes") for t in (r.get("miniature_universes") or [])
+          if isinstance(t.get("universes"), dict)]
+  m["universe"] = _mus[0] if _mus else None
+  m["universe_id"] = _mus[0]["id"] if _mus else None
+  _mfs = [t.get("factions") for t in (r.get("miniature_factions") or [])
+          if isinstance(t.get("factions"), dict)]
+  m["factions"] = _mfs
+  m["faction_ids"] = [f["id"] for f in _mfs if f.get("id")]
+  m["faction_id"] = m["faction_ids"][0] if m["faction_ids"] else None
+  if _mfs and not m.get("faction"):
+    m["faction"] = _mfs[0].get("name")
+  return m
+
 def sb_list_minis(q: str = "", ftype: str = "", tags: list | None = None,
                   page: int = 1, page_size: int = 24,
                   user_id: str | None = None,
@@ -416,34 +482,198 @@ def sb_list_minis(q: str = "", ftype: str = "", tags: list | None = None,
     lo = (page - 1) * page_size
     res = query.range(lo, lo + page_size - 1).execute()
     total = res.count or 0
-    items = []
-    for r in res.data or []:
-      m = {k: v for k, v in r.items()
-           if k not in ("visual_metadata", "lore", "rpg_profile", "miniature_tags")}
-      v = r.get("visual_metadata")
-      if isinstance(v, list):
-        v = v[0] if v else None
-      if v:
-        m.update({k: v.get(k) for k in
-          ("shape", "bioform", "material", "main_color", "secondary_color",
-           "weight_g", "height_mm", "radius_of_base_mm", "diameter_mm", "scale") if v.get(k) is not None})
-      lo_ = r.get("lore")
-      if isinstance(lo_, list):
-        lo_ = lo_[0] if lo_ else None
-      if lo_:
-        m.update({k: lo_.get(k) for k in
-          ("designer", "painted_by", "label", "lore_is_canon", "character_origin", "story", "comment", "year",
-           "code_or_reference", "url") if lo_.get(k) is not None})
-      rp = r.get("rpg_profile")
-      if isinstance(rp, list):
-        rp = rp[0] if rp else None
-      if rp:
-        m["system"] = rp.get("system")
-        m["faction"] = rp.get("faction")
-      m["tags"] = [t.get("tags", {}).get("name")
-                   for t in (r.get("miniature_tags") or []) if t.get("tags")]
-      items.append(m)
+    items = [_flatten_mini_row(r) for r in (res.data or [])]
     return {"items": items, "total": total}
+  return _with_retry(_op)
+
+# ------------------------------------------------------------ búsqueda MB-1
+# Búsqueda híbrida real de /api/agent/search. Todo va acotado por
+# collection_id resuelto desde el JWT (get_user_collection); NUNCA se usa el
+# fallback de _resolve_scope(None) aquí: sin user_id ni collection_id no se
+# devuelve nada.
+
+def _normalize_search(s) -> str:
+  """Minúsculas, sin tildes, espacios colapsados (igual que routers/agent._norm)."""
+  import unicodedata
+  t = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().lower()
+  return " ".join(t.split())
+
+def _ilike_pattern(norm_q: str) -> str:
+  """Patrón %q% seguro para PostgREST: fuera %, _ , ( ) \" ' y saltos."""
+  clean = "".join(c for c in norm_q if c not in "%_,()\"'\\")
+  return f"%{' '.join(clean.split())}%"
+
+# Rangos de relevancia para candidatos de texto (menor = mejor).
+_RANK_NAME, _RANK_SLUG, _RANK_ALIAS, _RANK_STORY, _RANK_ORIGIN = 0, 1, 2, 3, 4
+
+def sb_text_candidate_ids(collection_id: str, query: str, limit: int = 100) -> list[str]:
+  """Ids candidatos por texto de UNA colección, ordenados por relevancia.
+
+  1) ilike/or_ en miniatures (name, slug) y lore (story, character_origin).
+  2) Suplemento normalizado en Python (sin tildes) sobre columnas ligeras
+     id/name/slug/aliases + lore: el ilike de Postgres no quita tildes
+     ("dragon" no casa "Dragón") y los arrays de aliases no admiten ilike.
+  Sin N+1: son queries por lotes sobre la colección, acotadas a `limit`."""
+  if not collection_id:
+    return []
+  q = _normalize_search(query)
+  if not q:
+    return []
+  limit = max(1, min(int(limit or 100), 500))
+  pat = _ilike_pattern(q)
+
+  def _op(sb):
+    best: dict[str, int] = {}
+    order: dict[str, int] = {}
+    seq = 0
+
+    def note(mid, rank):
+      nonlocal seq
+      if not mid:
+        return
+      if mid not in order:
+        order[mid] = seq
+        seq += 1
+      if mid not in best or rank < best[mid]:
+        best[mid] = rank
+
+    # Columnas ligeras de la colección (sin embedding, paginado por lotes).
+    light: list[dict] = []
+    off = 0
+    while True:
+      pg = sb.table("miniatures").select("id,name,slug,aliases") \
+        .eq("collection_id", collection_id).order("id").range(off, off + 999).execute().data or []
+      if not pg:
+        break
+      light += pg
+      off += len(pg)
+      if len(pg) < 1000:
+        break
+    light_ids = {r["id"] for r in light}
+    lore_by_id: dict[str, dict] = {}
+    ids_list = [r["id"] for r in light]
+    for i in range(0, len(ids_list), 500):
+      for r in sb.table("lore").select("miniature_id,story,character_origin") \
+          .in_("miniature_id", ids_list[i:i + 500]).execute().data or []:
+        lore_by_id[r["miniature_id"]] = r
+
+    # A) ilike/or_ DB (rápido en el caso común sin tildes).
+    for r in sb.table("miniatures").select("id,name") \
+        .eq("collection_id", collection_id).or_(f"name.ilike.{pat},slug.ilike.{pat}") \
+        .limit(limit).execute().data or []:
+      note(r["id"], _RANK_NAME if q in _normalize_search(r.get("name")) else _RANK_SLUG)
+    if lore_by_id:
+      lrows = sb.table("lore").select("miniature_id,story,character_origin") \
+        .in_("miniature_id", ids_list[:500]).or_(f"story.ilike.{pat},character_origin.ilike.{pat}") \
+        .limit(limit).execute().data or []
+      for r in lrows:
+        if r["miniature_id"] in light_ids:
+          note(r["miniature_id"],
+               _RANK_STORY if q in _normalize_search(r.get("story")) else _RANK_ORIGIN)
+
+    # B) Suplemento normalizado: aliases + tildes + lore completo de la colección.
+    for r in light:
+      mid = r["id"]
+      if q in _normalize_search(r.get("name")):
+        note(mid, _RANK_NAME)
+      elif q in _normalize_search(r.get("slug")):
+        note(mid, _RANK_SLUG)
+      elif any(q in _normalize_search(a) for a in (r.get("aliases") or [])):
+        note(mid, _RANK_ALIAS)
+      lo = lore_by_id.get(mid) or {}
+      if q in _normalize_search(lo.get("story")):
+        note(mid, _RANK_STORY)
+      elif q in _normalize_search(lo.get("character_origin")):
+        note(mid, _RANK_ORIGIN)
+
+    return [mid for mid, _ in sorted(best.items(),
+                                     key=lambda kv: (kv[1], order.get(kv[0], 0)))][:limit]
+  return _with_retry(_op)
+
+def sb_vector_candidate_ids(collection_id: str, embedding, limit: int = 100,
+                            min_similarity: float = 0.25) -> list[str]:
+  """RPC match_miniatures (migración 011): ids por similitud coseno, mejor primero.
+
+  La RPC devuelve el top-N por distancia sin umbral; aquí se descartan los de
+  similitud < min_similarity (ruido ~0) para no contaminar la fusión RRF."""
+  if not collection_id or embedding is None:
+    return []
+  def _op(sb):
+    rows = sb.rpc("match_miniatures", {
+      "p_collection_id": collection_id,
+      "p_embedding": [float(x) for x in embedding],
+      "p_limit": int(limit),
+    }).execute().data or []
+    out = []
+    for r in rows:
+      sim = r.get("similarity")
+      if sim is not None and float(sim) < min_similarity:
+        continue
+      mid = r.get("miniature_id") or r.get("id")
+      if mid and str(mid) not in out:
+        out.append(str(mid))
+    return out
+  return _with_retry(_op)
+
+def sb_browse_ids(collection_id: str, limit: int = 100) -> list[str]:
+  """Query vacía: favoritas primero, luego más recientes (created_at desc)."""
+  if not collection_id:
+    return []
+  limit = max(1, min(int(limit or 100), 500))
+  def _op(sb):
+    rows: list[dict] = []
+    off = 0
+    while True:
+      pg = sb.table("miniatures").select("id,created_at") \
+        .eq("collection_id", collection_id).order("created_at", desc=True) \
+        .range(off, off + 999).execute().data or []
+      if not pg:
+        break
+      rows += pg
+      off += len(pg)
+      if len(pg) < 1000:
+        break
+    ids = [r["id"] for r in rows]
+    favs: set = set()
+    for i in range(0, len(ids), 500):
+      for r in sb.table("gameplay_usage").select("miniature_id,is_favorite") \
+          .in_("miniature_id", ids[i:i + 500]).eq("is_favorite", True).execute().data or []:
+        favs.add(r["miniature_id"])
+    ordered = [i for i in ids if i in favs] + [i for i in ids if i not in favs]
+    return ordered[:limit]
+  return _with_retry(_op)
+
+def sb_get_minis_by_ids(ids: list, user_id: str | None = None,
+                        collection_id: str | None = None) -> list[dict]:
+  """Filas completas (aplanadas, SIN embedding) de `ids`, en el orden dado.
+
+  1 query con joins embebidos (visual/lore/rpg/usage/tags/images portada).
+  Aislamiento: si hay user_id se resuelve SU colección; collection_id solo
+  vale si ya viene resuelto así. Sin ambos -> [] (nada de fallback default).
+  Acepta además la firma sb_get_minis_by_ids(ids, user_id) posicional."""
+  uniq: list[str] = []
+  for i in (ids or []):
+    s = str(i)
+    if s and s not in uniq:
+      uniq.append(s)
+  if not uniq:
+    return []
+  def _op(sb):
+    col_id = collection_id
+    if user_id and not col_id:
+      col_id, _ = get_user_collection(user_id)
+    if not col_id:
+      return []
+    sel = ("id,collection_id,name,slug,type,status,quantity,completeness_score,"
+           "size_category,paint_status,aliases,grid_cells,created_at,updated_at,"
+           "visual_metadata(*),lore(*),rpg_profile(system,faction,role),"
+           "gameplay_usage(play_count,is_favorite),images(secure_url,view_type),"
+           "miniature_tags(tags(name)),miniature_universes(universes(*)),"
+           "miniature_factions(factions(*))")
+    rows = sb.table("miniatures").select(sel).eq("collection_id", col_id) \
+      .in_("id", uniq).execute().data or []
+    by_id = {str(r["id"]): _flatten_mini_row(r, drop_embedding=True) for r in rows}
+    return [by_id[i] for i in uniq if i in by_id]
   return _with_retry(_op)
 
 def sb_update_mini(mid: str, payload: dict, user_id: str | None = None) -> dict:
