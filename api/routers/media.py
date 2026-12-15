@@ -6,7 +6,7 @@ suben aquí. Requiere login; propiedad verificada por colección.
 Requiere migración 003 (role + nuevos view_type); sin ella, las vistas
 nuevas devuelven 409 con instrucción.
 """
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel
 from typing import Optional
 
@@ -120,8 +120,16 @@ def covers(c: CoversIn, request: Request):
       best[mid] = (rank, r["secure_url"])
   return {"covers": {mid: url for mid, (_, url) in best.items()}}
 
+def _phash_best_effort(image_id: str) -> None:
+  """Hook MB-2 en background: un fallo de red/SSRF jamás rompe la subida."""
+  try:
+    from services.image_hash import phash_image
+    phash_image(image_id)
+  except Exception as e:
+    print(f"[phash] best-effort falló (imagen {image_id}): {e}")
+
 @router.post("/complete")
-def complete_image(img: ImageComplete, request: Request):
+def complete_image(img: ImageComplete, request: Request, background_tasks: BackgroundTasks):
   from services import db as _db
   uid = _uid(request)
   sb = _db.client()
@@ -146,7 +154,30 @@ def complete_image(img: ImageComplete, request: Request):
     if "check" in msg.lower() or "view_type" in msg.lower() or "role" in msg.lower():
       raise HTTPException(409, "Corre la migración supabase/migrations/003_paquete_editor.sql en Supabase (vistas por roles)")
     raise HTTPException(500, f"no se pudo guardar: {e}")
+  background_tasks.add_task(_phash_best_effort, row["id"])
   return row
+
+@router.get("/duplicates")
+def image_duplicates(request: Request, max_distance: int = 8, limit: int = 50):
+  """Pares de imágenes con pHash cercano (distancia de Hamming). MB-2."""
+  from services import db as _db
+  max_distance = max(0, min(64, int(max_distance)))
+  limit = max(1, min(500, int(limit)))
+  if not _db.is_configured():
+    return {"duplicates": [], "max_distance": max_distance, "count": 0,
+            "mode": "demo-local"}
+  uid = _uid(request)
+  col_id, _ = _db.get_user_collection(uid)
+  try:
+    from services.image_hash import find_duplicates
+    pairs = find_duplicates(max_distance=max_distance, limit=limit,
+                            collection_id=col_id)
+  except HTTPException:
+    raise
+  except Exception as e:
+    raise HTTPException(500, f"duplicates falló: {e}")
+  return {"duplicates": pairs, "max_distance": max_distance,
+          "count": len(pairs), "mode": "supabase"}
 
 @router.delete("/{image_id}")
 def delete_image(image_id: str, request: Request):

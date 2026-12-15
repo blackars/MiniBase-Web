@@ -135,7 +135,17 @@ def _resolve_scope(user_id: str | None):
     return get_user_collection(user_id)
   return get_default_collection()
 
-def sb_create_mini(payload: dict, user_id: str | None = None) -> dict:
+def _embed_best_effort(mid: str) -> None:
+  """Hook MB-2: embedding tras guardar SIN romper nunca la escritura principal.
+  Import local para evitar circulares; si la migración 010 aún no corre, se
+  loguea y la mini queda guardada igual (el backfill la poblará luego)."""
+  try:
+    from services.embeddings import embed_mini
+    embed_mini(mid)
+  except Exception as e:
+    print(f"[embeddings] best-effort falló (mini {mid}): {e}")
+
+def sb_create_mini(payload: dict, user_id: str | None = None, embed: bool = True) -> dict:
   def _op(sb):
     col_id, owner_id = _resolve_scope(user_id)
     assert col_id, "sin colección: entra a la web una vez para crearla"
@@ -182,6 +192,8 @@ def sb_create_mini(payload: dict, user_id: str | None = None) -> dict:
         pass
     return mid
   mid = _with_retry(_op)
+  if embed:
+    _embed_best_effort(mid)
   return sb_get_mini(mid, user_id)
 
 def sb_get_mini(mid: str, user_id: str | None = None) -> dict:
@@ -676,7 +688,7 @@ def sb_get_minis_by_ids(ids: list, user_id: str | None = None,
     return [by_id[i] for i in uniq if i in by_id]
   return _with_retry(_op)
 
-def sb_update_mini(mid: str, payload: dict, user_id: str | None = None) -> dict:
+def sb_update_mini(mid: str, payload: dict, user_id: str | None = None, embed: bool = True) -> dict:
   def _op(sb):
     if user_id:
       col_id, _ = get_user_collection(user_id)
@@ -731,6 +743,8 @@ def sb_update_mini(mid: str, payload: dict, user_id: str | None = None) -> dict:
         pass
     return mid
   mid2 = _with_retry(_op)
+  if embed:
+    _embed_best_effort(mid2)
   return sb_get_mini(mid2, user_id)
 
 def sb_delete_mini(mid: str, user_id: str | None = None):

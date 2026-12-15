@@ -30,9 +30,19 @@ async def direct(request: Request, file: UploadFile, sheet: str | None = Form(No
     except Exception:
         raise HTTPException(400, "mapping inválido (no es JSON)")
     try:
-        return await run_in_threadpool(
+        res = await run_in_threadpool(
             _bulk.bulk_upsert, raw, file.filename or "upload.xlsx",
             sheet, mmap, uid, bool(dry_run))
+        if (not dry_run and isinstance(res, dict)
+                and (res.get("new", 0) + res.get("updated", 0)) > 0):
+            # MB-2: no calcular embeddings en la request; encolar para el script.
+            try:
+                from services.embeddings import queue_backfill_task
+                col_id, _ = _db.get_user_collection(uid)
+                queue_backfill_task(col_id)
+            except Exception as e:
+                print(f"[imports-direct] cola embedding_backfill: {e}")
+        return res
     except AssertionError as e:
         raise HTTPException(500, str(e))
     except Exception as e:

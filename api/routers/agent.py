@@ -247,6 +247,26 @@ def _demo_search(query, flt, limit, offset):
            for i, x in enumerate(rows[offset:offset + limit], start=1)]
   return items, total
 
+@router.get("/embeddings/status")
+def embeddings_status(request: Request):
+  """Conteos reales con/sin embedding, modelos y últimos errores (MB-2)."""
+  from services import db as _db
+  if not _db.is_configured():
+    return {"collection_id": None, "total": 0, "with_embedding": 0,
+            "without_embedding": 0, "models": {}, "provider": None,
+            "model": None, "last_errors": [], "recent_tasks": [],
+            "mode": "demo-local"}
+  uid = _uid(request)
+  col_id, _ = _db.get_user_collection(uid)
+  try:
+    from services.embeddings import get_status
+    out = get_status(collection_id=col_id)
+  except HTTPException:
+    raise
+  except Exception as e:
+    raise HTTPException(500, f"embeddings/status falló: {e}")
+  return {**out, "mode": "supabase"}
+
 @router.get("/search")
 def search(request: Request, query: str = "", collection_id: str = "default",
            limit: int = 12, offset: int = 0,

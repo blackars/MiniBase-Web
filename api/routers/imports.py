@@ -608,7 +608,7 @@ async def confirm(payload: dict, request: Request):
           mini = MiniIn(**{k: merged.get(k) for k in MiniIn.model_fields})
           merged["slug"] = slug
           merged["completeness_score"] = completeness(mini)
-          _db.sb_update_mini(mid, merged, user_id=uid)
+          _db.sb_update_mini(mid, merged, user_id=uid, embed=False)  # masiva: encola backfill al cerrar el job
           report["updated"] += 1
           _track_missing(_db.client(), mid, rec, name, report)
         except Exception as e2:
@@ -622,7 +622,7 @@ async def confirm(payload: dict, request: Request):
       print(f"[imports] bulk falló, reintento fila por fila: {e}")
       for full, rec, name in pending:
         try:
-          created = _db.sb_create_mini(full, user_id=uid)
+          created = _db.sb_create_mini(full, user_id=uid, embed=False)  # masiva: encola backfill al cerrar el job
           report["imported"] += 1
           _track_missing(_db.client(), created["id"], rec, name, report)
         except Exception as e2:
@@ -664,6 +664,13 @@ async def confirm(payload: dict, request: Request):
           "finished_at": now}).execute()
       except Exception as e:
         print(f"[imports] historial: {e}")
+    if done and (acc["imported"] + acc["updated"]) > 0:
+      # MB-2: jamás ~600 embeddings en la request; queda la tarea para el script.
+      try:
+        from services.embeddings import queue_backfill_task
+        queue_backfill_task(col_id)
+      except Exception as e:
+        print(f"[imports] cola embedding_backfill: {e}")
     return {"chunk": chunk, "chunk_report": report,
             "job": {"processed_chunks": chunk.get("index", 0) + 1,
                     "total_chunks": chunk.get("total", 1),

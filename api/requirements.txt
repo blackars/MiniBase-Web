@@ -9,7 +9,13 @@ python-slugify>=8.0
 supabase>=2.5
 cloudinary>=1.40
 psycopg2-binary>=2.9  # bulk directo pooler :6543 (1 transacción, sin chunks)
+pillow>=10.0  # pHash de imágenes (services/image_hash.py)
+imagehash>=4.3  # pHash perceptual (services/image_hash.py)
 # Opcionales (CV futuro / backup):
 # boto3>=1.34
-# imagehash>=4.3
-# pillow>=10.0
+# Embeddings (MB-2, services/embeddings.py): instala SOLO el proveedor que uses.
+# EMBEDDING_PROVIDER=openai requiere OPENAI_API_KEY (el código usa el SDK si
+# está o HTTPS directo si no; el SDK solo da mejor manejo de reintentos):
+# openai>=1.30
+# EMBEDDING_PROVIDER=local (pesado: torch; modelo distiluse-base-multilingual-cased-v2, 512d):
+# sentence-transformers>=3.0
