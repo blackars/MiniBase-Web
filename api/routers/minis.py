@@ -1,6 +1,6 @@
 """P1: CRUD miniaturas + completeness + firma Cloudinary."""
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional
 try:
   from slugify import slugify
@@ -61,8 +61,45 @@ class MiniIn(BaseModel):
   code_or_reference: Optional[str] = None
   url: Optional[str] = None
   system: Optional[str] = None
-  faction: Optional[str] = None
+  faction: Optional[str] = None  # string compat (rpg_profile); la verdad es miniature_factions
+  # MB-4: entidades de primera clase (migracion 012). Nombre (upsert por
+  # slug en la coleccion) o id explicito; id manda si viene.
+  universe: Optional[str] = None
+  universe_id: Optional[str] = None
+  faction_id: Optional[str] = None
   stats: dict = {}
+
+  @field_validator("aliases", "tags", mode="before")
+  @classmethod
+  def _none_list(cls, v):
+    return [] if v is None else v
+
+  @field_validator("grid_cells", mode="before")
+  @classmethod
+  def _none_grid(cls, v):
+    return 1 if v is None else v
+
+  @field_validator("play_count", mode="before")
+  @classmethod
+  def _none_play(cls, v):
+    return 0 if v is None else v
+
+  @field_validator("universe", "faction", "universe_id", "faction_id",
+                   mode="before")
+  @classmethod
+  def _world_coerce(cls, v, info=None):
+    """Acepta objetos MB-4 ({id,name,...} de sb_get_mini/dataset) ademas de
+    strings: universe/faction quedan como nombre, *_id como id. Asi el
+    codigo existente MiniIn(**{k: m.get(k) for k in model_fields}) no rompe
+    al reconstruir una mini ya enriquecida con objetos."""
+    if isinstance(v, dict):
+      fid = getattr(info, "field_name", "") if info else ""
+      if fid.endswith("_id"):
+        return v.get("id") or v.get("name")
+      return v.get("name") or v.get("id")
+    if isinstance(v, list):
+      return cls._world_coerce(v[0], info) if v else None
+    return v
   # Campos IA (009): DM agéntico + proyector. Todos opcionales.
   size_category: Optional[str] = None  # tiny|small|medium|large|huge|gargantuan
   paint_status: Optional[str] = None  # sin_pintar|base|avanzado|terminada
@@ -126,6 +163,28 @@ def _require_uid(request) -> str:
 def _optional_uid(request) -> str | None:
   """UID si hay token válido, None si no hay auth (lectura pública permitida)."""
   return _caller_uid(request)
+
+def _is_unique_violation(e) -> bool:
+  msg = str(e)
+  return "23505" in msg or "duplicate key" in msg.lower()
+
+def _unique_slug_demo(desired, exclude_id=None):
+  """Slug libre en DEMO_STORE (mismo criterio -v2 que Supabase)."""
+  base = (desired or "sin-nombre").strip("-") or "sin-nombre"
+  slug, n = base, 2
+  taken = {r.get("slug") for rid, r in DEMO_STORE.items() if rid != exclude_id}
+  while slug in taken:
+    slug = f"{base}-v{n}"
+    n += 1
+  return slug
+
+@router.get("/facets/universes")
+@router.get("/facets/factions")
+def world_facets(request: Request):
+  """Alias MB-4 bajo /minis (las rutas canonicas son /api/facets/*)."""
+  from routers.world import _facets_payload
+  return _facets_payload(request, universe_only=request.url.path.endswith("universes"))
+
 
 @router.get("/facets/tags")
 def tag_facets(request: Request, type: str = ""):
@@ -243,6 +302,23 @@ def list_minis(request: Request, collection_id: str = "default", q: str = "",
     items = [x for x in items if _match(x)]
   for k, v in direct.items():
     items = [x for x in items if str(x.get(k) or "") == str(v)]
+  if universe_id:
+    def _uni_match(x):
+      u = x.get("universe")
+      return str(x.get("universe_id") or (u.get("id") if isinstance(u, dict) else "")) == universe_id \
+        or (isinstance(u, dict) and str(u.get("slug") or "") == universe_id)
+    items = [x for x in items if _uni_match(x)]
+  if faction_id:
+    def _fac_match(x):
+      ids = {str(x.get("faction_id") or "")}
+      for f in (x.get("factions") or []):
+        if isinstance(f, dict):
+          ids.add(str(f.get("id") or ""))
+          ids.add(str(f.get("slug") or ""))
+        else:
+          ids.add(str(f))
+      return faction_id in ids
+    items = [x for x in items if _fac_match(x)]
   total = len(items)
   return {"collection_id": collection_id, "q": q,
           "items": items[(page - 1) * page_size:page * page_size],
@@ -262,7 +338,10 @@ def create_mini(m: MiniIn, request: Request):
       raise
     except Exception as e:
       print(f"[minis] sb_create error: {e}")
+      if _is_unique_violation(e):
+        raise HTTPException(409, f"Ya existe una mini con el nombre «{m.name.strip()}» en tu colección; cambia el nombre o edita la existente.")
       raise HTTPException(500, f"Supabase falló tras 3 intentos: {e}")
+  payload["slug"] = _unique_slug_demo(payload["slug"])
   mid = str(uuid.uuid4())
   rec = {"id": mid, **payload}
   DEMO_STORE[mid] = rec
@@ -304,9 +383,12 @@ def update_mini(mini_id: str, m: MiniIn, request: Request):
       raise HTTPException(403, str(e))
     except Exception as e:
       print(f"[minis] sb_update error: {e}")
+      if _is_unique_violation(e):
+        raise HTTPException(409, f"Ya existe otra mini con el nombre «{m.name.strip()}» en tu colección; elige otro nombre.")
       raise HTTPException(500, f"Supabase falló tras 3 intentos: {e}")
   if mini_id not in DEMO_STORE:
     raise HTTPException(404, "no existe")
+  payload["slug"] = _unique_slug_demo(payload["slug"], exclude_id=mini_id)
   rec = {"id": mini_id, **payload}
   DEMO_STORE[mini_id] = rec
   try:
@@ -358,7 +440,13 @@ def get_dataset(mini_id: str, request: Request):
   uid = _optional_uid(request) if _use_sb() else None
   if not _use_sb():
     if mini_id in DEMO_STORE:
-      return {"mini_id": mini_id, "ficha": DEMO_STORE[mini_id],
+      rec = DEMO_STORE[mini_id]
+      uni = rec.get("universe")
+      facs = rec.get("factions") or ([{"id": rec.get("faction_id"), "name": rec.get("faction")}]
+                                    if rec.get("faction") or rec.get("faction_id") else [])
+      return {"mini_id": mini_id, "ficha": rec,
+              "universe": uni if isinstance(uni, dict) else ({"name": uni} if uni else None),
+              "factions": facs,
               "views": [], "embedding": None, "mode": "demo-local"}
     raise HTTPException(404, "no existe")
   try:
@@ -377,9 +465,13 @@ def get_dataset(mini_id: str, request: Request):
     except Exception as e:
       print(f"[dataset] views/embedding: {e}")
     result = {"mini_id": mini_id, "ficha": m,
+              # MB-4: objetos, no solo strings (strings quedan en ficha/ia).
+              "universe": m.get("universe"),
+              "factions": m.get("factions") or [],
               "ia": {k: m.get(k) for k in
                      ("size_category", "paint_status", "aliases", "grid_cells",
-                      "role", "system", "faction", "play_count", "is_favorite")},
+                      "role", "system", "faction", "play_count", "is_favorite",
+                      "universe_id", "faction_id")},
               "views": views, "embedding": emb, "mode": "supabase"}
   except HTTPException:
     raise

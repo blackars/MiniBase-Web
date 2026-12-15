@@ -56,6 +56,12 @@ def _with_retry(fn, tries: int = 3):
       return fn(client())
     except Exception as e:
       last = e
+      msg = str(e)
+      # Un unique-violation (23505) es determinista: reintentar no lo arregla
+      # y solo triplica el ruido en el log.
+      if "23505" in msg or "duplicate key" in msg.lower():
+        print(f"[db] error no reintentable (duplicado): {e}")
+        raise
       print(f"[db] intento {i + 1}/{tries} falló: {e}")
   raise last
 
@@ -129,6 +135,38 @@ def _ensure_tags(sb, user_id: str, names: list[str]) -> list[str]:
         ids.append(ins.data[0]["id"])
   return ids
 
+def _apply_world(sb, col_id, mid, payload: dict, source: str = "manual") -> dict:
+  """MB-4: enlaza universo/faccion de la mini desde el payload.
+
+  Campos: universe (str|dict), faction (str|dict), universe_id, faction_id.
+  Solo actua si alguno viene no-vacio (un PUT viejo sin campos MB-4 conserva
+  los enlaces). Faccion sin universo -> 'Sin universo' de la coleccion
+  (services/world.py). Devuelve nombres resueltos para rpg_profile.
+  Nunca rompe la escritura principal: si 012 aun no corre, loguea y sigue."""
+  try:
+    from services import world as _w
+    has_u = payload.get("universe") is not None or payload.get("universe_id") is not None
+    has_f = payload.get("faction") is not None or payload.get("faction_id") is not None
+    if not (has_u or has_f):
+      return {}
+    res = _w.set_mini_world(
+      sb, col_id, mid,
+      universe=payload.get("universe") if has_u else None,
+      faction=payload.get("faction") if has_f else None,
+      universe_id=payload.get("universe_id") if has_u else None,
+      faction_id=payload.get("faction_id") if has_f else None,
+      source=source, replace=True)
+    out = {}
+    if res.get("faction"):
+      out["faction"] = res["faction"].get("name")
+    if res.get("universe"):
+      out["universe"] = res["universe"].get("name")
+    return out
+  except Exception as e:
+    print(f"[world] apply ({mid}): {e}")
+    return {}
+
+
 def _resolve_scope(user_id: str | None):
   """(collection_id, owner_id): del usuario logueado o la default bootstrap."""
   if user_id:
@@ -145,13 +183,24 @@ def _embed_best_effort(mid: str) -> None:
   except Exception as e:
     print(f"[embeddings] best-effort falló (mini {mid}): {e}")
 
+def _unique_mini_slug(sb, col_id, desired, exclude_id=None):
+  """Slug libre dentro de la colección (sufijo -v2, -v3... en colisión).
+
+  Mismo criterio que MB-4 (universos) e imports: dos piezas pueden compartir
+  nombre (p. ej. cargar la misma mini dos veces a mano); el slug único las
+  desambigua sin chocar con miniatures_collection_id_slug_key ni dar un 500."""
+  from services import world as _w
+  return _w.resolve_unique_slug(sb, "miniatures", {"collection_id": col_id},
+                                desired, exclude_id=exclude_id)
+
 def sb_create_mini(payload: dict, user_id: str | None = None, embed: bool = True) -> dict:
   def _op(sb):
     col_id, owner_id = _resolve_scope(user_id)
     assert col_id, "sin colección: entra a la web una vez para crearla"
     tags = payload.get("tags") or []
+    slug = _unique_mini_slug(sb, col_id, payload.get("slug") or payload.get("name"))
     m = sb.table("miniatures").insert({
-      "collection_id": col_id, "name": payload["name"], "slug": payload["slug"],
+      "collection_id": col_id, "name": payload["name"], "slug": slug,
       "type": payload.get("type", "mini"), "quantity": payload.get("quantity", 1),
       "completeness_score": payload.get("completeness_score", 0),
       "size_category": payload.get("size_category"),
@@ -174,10 +223,16 @@ def sb_create_mini(payload: dict, user_id: str | None = None, embed: bool = True
       "story": payload.get("story"), "comment": payload.get("comment"), "year": payload.get("year"),
       "code_or_reference": payload.get("code_or_reference"),
       "url": payload.get("url")}, on_conflict="miniature_id").execute()
-    if payload.get("system") or payload.get("faction") or payload.get("role"):
+    # MB-4: resolver mundo/faccion ANTES de rpg para escribir el string
+    # de compatibilidad con el nombre real de la entidad enlazada.
+    _world = _apply_world(sb, col_id, mid, payload)
+    _faction_str = _world.get("faction")
+    if not _faction_str and isinstance(payload.get("faction"), str):
+      _faction_str = payload.get("faction")
+    if payload.get("system") or _faction_str or payload.get("role"):
       sb.table("rpg_profile").upsert({
         "miniature_id": mid, "system": payload.get("system"),
-        "faction": payload.get("faction"),
+        "faction": _faction_str,
         "role": payload.get("role")}, on_conflict="miniature_id").execute()
     sb.table("gameplay_usage").upsert({
       "miniature_id": mid,
@@ -231,6 +286,22 @@ def sb_get_mini(mid: str, user_id: str | None = None) -> dict:
       if t:
         names.append(t[0]["name"])
     out["tags"] = names
+    # MB-4: objetos de universo/facciones. faction (string) queda como el
+    # nombre de la primera faccion enlazada si no vino de rpg_profile.
+    try:
+      from services import world as _w
+      _world = _w.get_mini_world(sb, mid, collection_id=m.get("collection_id"))
+      out["universe"] = _world["universe"]
+      out["universe_id"] = _world["universe_id"]
+      out["factions"] = _world["factions"]
+      out["faction_id"] = _world["faction_id"]
+      out["faction_ids"] = _world["faction_ids"]
+      if _world["factions"] and not out.get("faction"):
+        out["faction"] = _world["factions"][0].get("name")
+    except Exception as e:
+      print(f"[world] get ({mid}): {e}")
+      out.setdefault("universe", None)
+      out.setdefault("factions", [])
     return out
   return _with_retry(_op)
 
@@ -278,6 +349,28 @@ def sb_tag_facets(user_id: str | None = None, ftype: str = "") -> list[dict]:
     return sorted([{"name": n, "count": c} for n, c in counts.items()],
                   key=lambda x: -x["count"])
   return _with_retry(_op)
+
+def sb_universe_facets(user_id: str | None = None) -> list[dict]:
+  """MB-4: universos de la coleccion con conteo de minis enlazadas."""
+  def _op(sb):
+    col_id, _ = _resolve_scope(user_id)
+    if not col_id:
+      return []
+    from services import world as _w
+    return _w.list_universes(sb, col_id)
+  return _with_retry(_op)
+
+
+def sb_faction_facets(user_id: str | None = None) -> list[dict]:
+  """MB-4: facciones de la coleccion (via sus universos) con conteos."""
+  def _op(sb):
+    col_id, _ = _resolve_scope(user_id)
+    if not col_id:
+      return []
+    from services import world as _w
+    return _w.list_factions(sb, col_id)
+  return _with_retry(_op)
+
 
 FIELD_FACETS_VISUAL = ["main_color", "secondary_color", "bioform", "material",
                        "height_mm", "radius_of_base_mm", "diameter_mm"]
@@ -749,8 +842,10 @@ def sb_update_mini(mid: str, payload: dict, user_id: str | None = None, embed: b
     else:
       col_id, owner = _resolve_scope(None)
       owner = owner
+    slug = _unique_mini_slug(sb, col_id, payload.get("slug") or payload.get("name"),
+                             exclude_id=mid)
     sb.table("miniatures").update({
-      "name": payload["name"], "slug": payload["slug"], "type": payload.get("type", "mini"),
+      "name": payload["name"], "slug": slug, "type": payload.get("type", "mini"),
       "quantity": payload.get("quantity", 1),
       "completeness_score": payload.get("completeness_score", 0),
       "size_category": payload.get("size_category"),
@@ -772,10 +867,16 @@ def sb_update_mini(mid: str, payload: dict, user_id: str | None = None, embed: b
       "story": payload.get("story"), "comment": payload.get("comment"), "year": payload.get("year"),
       "code_or_reference": payload.get("code_or_reference"),
       "url": payload.get("url")}, on_conflict="miniature_id").execute()
-    if payload.get("system") or payload.get("faction") or payload.get("role"):
+    # MB-4: resolver mundo/faccion ANTES de rpg para escribir el string
+    # de compatibilidad con el nombre real de la entidad enlazada.
+    _world = _apply_world(sb, col_id, mid, payload)
+    _faction_str = _world.get("faction")
+    if not _faction_str and isinstance(payload.get("faction"), str):
+      _faction_str = payload.get("faction")
+    if payload.get("system") or _faction_str or payload.get("role"):
       sb.table("rpg_profile").upsert({
         "miniature_id": mid, "system": payload.get("system"),
-        "faction": payload.get("faction"),
+        "faction": _faction_str,
         "role": payload.get("role")}, on_conflict="miniature_id").execute()
     sb.table("gameplay_usage").upsert({
       "miniature_id": mid,

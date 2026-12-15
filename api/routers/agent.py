@@ -13,8 +13,13 @@ def _uid(request: Request) -> str:
     raise HTTPException(401, "token inválido")
 
 @router.get("/missing")
-def missing_inbox(request: Request, field: str = "", limit: int = 50, offset: int = 0):
-  """Cola de campos faltantes para completar poco a poco desde cualquier sitio."""
+def missing_inbox(request: Request, field: str = "", limit: int = 50, offset: int = 0,
+                  mini_id: str = ""):
+  """Cola de campos faltantes para completar poco a poco desde cualquier sitio.
+
+  mini_id (opcional): limita la cola a una sola mini de la colección del
+  usuario (p. ej. la página de detalle). Si esa mini no es suya, la cola
+  sale vacía: nunca filtra ni revela minis ajenas."""
   from services import db as _db
   uid = _uid(request)
   sb = _db.client()
@@ -30,7 +35,8 @@ def missing_inbox(request: Request, field: str = "", limit: int = 50, offset: in
     off += len(page)
     for r in page:
       names[r["id"]] = r["name"]
-  ids = list(names.keys())
+  ids = [mini_id] if (mini_id and mini_id in names) else (
+      [] if mini_id else list(names.keys()))
   total = 0
   items = []
   # missing_fields con join manual por mini (paginado por bloques de minis)
@@ -97,6 +103,26 @@ SEEDS = [
    "tags": ["D&D"], "material": "cartón", "main_color": "marrón",
    "completeness_score": 45, "story": "Token reversible"},
 ]
+
+@router.get("/embeddings/status")
+def embeddings_status(request: Request):
+  """Conteos reales con/sin embedding, modelos y últimos errores (MB-2)."""
+  from services import db as _db
+  if not _db.is_configured():
+    return {"collection_id": None, "total": 0, "with_embedding": 0,
+            "without_embedding": 0, "models": {}, "provider": None,
+            "model": None, "last_errors": [], "recent_tasks": [],
+            "mode": "demo-local"}
+  uid = _uid(request)
+  col_id, _ = _db.get_user_collection(uid)
+  try:
+    from services.embeddings import get_status
+    out = get_status(collection_id=col_id)
+  except HTTPException:
+    raise
+  except Exception as e:
+    raise HTTPException(500, f"embeddings/status falló: {e}")
+  return {**out, "mode": "supabase"}
 
 def _norm_query(s: str) -> str:
   return " ".join(_norm(s or "").split())
@@ -246,26 +272,6 @@ def _demo_search(query, flt, limit, offset):
   items = [_serialize(x, 1.0 / (60 + i), "text", query)
            for i, x in enumerate(rows[offset:offset + limit], start=1)]
   return items, total
-
-@router.get("/embeddings/status")
-def embeddings_status(request: Request):
-  """Conteos reales con/sin embedding, modelos y últimos errores (MB-2)."""
-  from services import db as _db
-  if not _db.is_configured():
-    return {"collection_id": None, "total": 0, "with_embedding": 0,
-            "without_embedding": 0, "models": {}, "provider": None,
-            "model": None, "last_errors": [], "recent_tasks": [],
-            "mode": "demo-local"}
-  uid = _uid(request)
-  col_id, _ = _db.get_user_collection(uid)
-  try:
-    from services.embeddings import get_status
-    out = get_status(collection_id=col_id)
-  except HTTPException:
-    raise
-  except Exception as e:
-    raise HTTPException(500, f"embeddings/status falló: {e}")
-  return {**out, "mode": "supabase"}
 
 @router.get("/search")
 def search(request: Request, query: str = "", collection_id: str = "default",

@@ -303,6 +303,20 @@ def bulk_upsert(file_bytes: bytes, filename: str, sheet: str | None = None,
                 cols = [d[0] for d in cur.description]
                 for r in cur.fetchall():
                     current[r[0]] = dict(zip(cols, r))
+                # MB-4: nombre de universo ya enlazado (savepoint: si 012 aun
+                # no corre, el import sigue sin tocar el merge).
+                try:
+                    cur.execute("SAVEPOINT world_cur")
+                    cur.execute(
+                        "select mu.miniature_id, u.name from public.miniature_universes mu "
+                        "join public.universes u on u.id = mu.universe_id "
+                        "where mu.miniature_id = any(%s::uuid[])", (mids,))
+                    for _mid2, _uname in cur.fetchall():
+                        if _mid2 in current:
+                            current[_mid2]["universe"] = _uname
+                    cur.execute("RELEASE SAVEPOINT world_cur")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT world_cur")
 
             def merged(mid, rec):
                 base = current.get(mid, {}) or {}
@@ -328,6 +342,7 @@ def bulk_upsert(file_bytes: bytes, filename: str, sheet: str | None = None,
                     "aliases": list(base.get("aliases") or []),
                     "grid_cells": base.get("grid_cells") or 1,
                     "system": base.get("system"), "faction": base.get("faction"),
+                    "universe": base.get("universe"),
                     "role": base.get("role"),
                     "play_count": base.get("play_count") or 0,
                     "is_favorite": base.get("is_favorite"),
@@ -506,6 +521,73 @@ def bulk_upsert(file_bytes: bytes, filename: str, sheet: str | None = None,
                         "insert into public.missing_fields (miniature_id, field_name, severity,"
                         " suggested_question) values %s",
                         [(m, c, "low", q) for m, c, q in miss])
+            # MB-4: universos/facciones + enlaces (savepoint: sin 012 el
+            # import de minis/tags/rpg no se revierte). Sin universo ->
+            # reserva "Sin universo" por coleccion. Reemplaza enlaces solo
+            # en filas cuyo final trae universe/faction.
+            try:
+                cur.execute("SAVEPOINT world")
+                _uni_by_slug: dict = {}
+
+                def _ensure_universe(name):
+                    slug = slugify(name) or "sin-universo"
+                    if slug not in _uni_by_slug:
+                        cur.execute(
+                            "insert into public.universes (collection_id, name, slug)"
+                            " values (%s,%s,%s) on conflict (collection_id, slug)"
+                            " do update set name=excluded.name returning id",
+                            (str(col_id), name, slug))
+                        _uni_by_slug[slug] = cur.fetchone()[0]
+                    return _uni_by_slug[slug]
+
+                _fac_by_key: dict = {}
+
+                def _ensure_faction(universe_id, name):
+                    slug = slugify(name) or "sin-faccion"
+                    key = (str(universe_id), slug)
+                    if key not in _fac_by_key:
+                        cur.execute(
+                            "insert into public.factions (universe_id, name, slug)"
+                            " values (%s,%s,%s) on conflict (universe_id, slug)"
+                            " do update set name=excluded.name returning id",
+                            (str(universe_id), name, slug))
+                        _fac_by_key[key] = cur.fetchone()[0]
+                    return _fac_by_key[key]
+
+                _mu_pairs, _mf_pairs, _world_mids = [], [], []
+                for _i, _r in enumerate(all_rows):
+                    _f = _r[3]
+                    _uname = _f.get("universe")
+                    _fname = _f.get("faction")
+                    if not _uname and not _fname:
+                        continue
+                    _mid3 = id_by_row[_i]
+                    _world_mids.append(_mid3)
+                    _uid3 = _ensure_universe(_uname or "Sin universo")
+                    _mu_pairs.append((_mid3, _uid3))
+                    if _fname:
+                        _fid3 = _ensure_faction(_uid3, _fname)
+                        _mf_pairs.append((_mid3, _fid3))
+                if _world_mids:
+                    cur.execute("delete from public.miniature_universes"
+                                  " where miniature_id = any(%s::uuid[])", (_world_mids,))
+                    cur.execute("delete from public.miniature_factions"
+                                  " where miniature_id = any(%s::uuid[])", (_world_mids,))
+                if _mu_pairs:
+                    execute_values(cur,
+                        "insert into public.miniature_universes"
+                        " (miniature_id, universe_id, source) values %s"
+                        " on conflict do nothing",
+                        [(a, b, "import_excel_direct") for a, b in _mu_pairs])
+                if _mf_pairs:
+                    execute_values(cur,
+                        "insert into public.miniature_factions"
+                        " (miniature_id, faction_id, source) values %s"
+                        " on conflict do nothing",
+                        [(a, b, "import_excel_direct") for a, b in _mf_pairs])
+                cur.execute("RELEASE SAVEPOINT world")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT world")
             # Historial en savepoint: si la tabla imports no tiene las columnas
             # de la migración 003, el fallo NO debe revertir los datos.
             try:

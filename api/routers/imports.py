@@ -31,6 +31,8 @@ GROUPS = {
              "weight_g", "height_mm", "radius_of_base_mm", "diameter_mm", "scale"],
   "narrativa": ["designer", "painted_by", "label", "lore_is_canon",
                 "character_origin", "story", "comment"],
+  # MB-4: universo/faccion son entidades (universes/factions 012), NO tags.
+  "mundo": ["universe", "faction"],
   "clasificacion": ["tags"],
   # IA (009, DM agéntico): también mapeables desde Excel si la hoja los trae.
   "ia": ["size_category", "paint_status", "aliases", "grid_cells",
@@ -72,7 +74,11 @@ ALIASES = {
   "diameter": "diameter_mm", "diametro": "diameter_mm",
   "scale": "scale", "escala": "scale",
   "tags": "tags", "tag": "tags", "etiquetas": "tags", "etiqueta": "tags",
-  "themes": "tags", "tematica": "tags", "universo": "tags", "faccion": "tags",
+  "themes": "tags", "tematica": "tags",
+  # MB-4: antes caian a tags; ahora son entidades propias (012).
+  "universo": "universe", "universe": "universe", "universos": "universe",
+  "world": "universe", "mundo": "universe",
+  "faccion": "faction", "faction": "faction", "facciones": "faction",
   "designer": "designer", "disenador": "designer", "autor": "designer",
   "sculptor": "designer", "escultor": "designer", "creador": "designer",
   "paintedby": "painted_by", "pintor": "painted_by", "pintado": "painted_by",
@@ -354,6 +360,20 @@ async def confirm(payload: dict, request: Request):
       except Exception:
         pass
 
+  def _link_world(mid: str, universe_name, faction_name, replace: bool = True):
+    """MB-4: upsert universo/faccion por slug y crea los enlaces. Nunca
+    rompe el import: si 012 aun no corre, se loguea y la mini queda igual
+    (rpg_profile.faction ya guarda el string de compatibilidad)."""
+    if not universe_name and not faction_name:
+      return
+    try:
+      from services import world as _world
+      _world.set_mini_world(sb, col_id, mid, universe=universe_name,
+                            faction=faction_name, source="import_excel",
+                            replace=replace)
+    except Exception as e:
+      print(f"[imports] mundo (mini {mid}): {e}")
+
   def _bulk_create(col_id: str, owner_id: str, pending: list, report: dict):
     sb = _db.client()
     minis_rows = [{"collection_id": col_id, "name": f["name"], "slug": f["slug"],
@@ -407,6 +427,11 @@ async def confirm(payload: dict, request: Request):
                for f, _, _ in pending for t in (f.get("tags") or []) if t in tid_by_name]
       if pairs:
         _db._with_retry(lambda s: s.table("miniature_tags").insert(pairs).execute())
+    # MB-4: universo/faccion como entidades (SIN universo -> reserva por
+    # coleccion, ver services/world.py). Faccion sola tambien linkea su
+    # universo; rpg_profile.faction ya quedo arriba como string.
+    for f, _rec, _name in pending:
+      _link_world(f["_mid"], f.get("universe"), f.get("faction"))
     if miss_rows:
       mids = list({m for m, _, _ in [(f['_mid'], 0, 0) for f, _, _ in pending]})
       try:
@@ -420,7 +445,8 @@ async def confirm(payload: dict, request: Request):
     sb = _db.client()
     mids = [mid for mid, _, _, _ in items]
     sel = ("*,visual_metadata(*),lore(*),rpg_profile(system,faction),"
-           "miniature_tags(tags(name))")
+           "miniature_tags(tags(name)),miniature_universes(universes(*)),"
+           "miniature_factions(factions(*))")
     det = _db._with_retry(lambda s: s.table("miniatures").select(sel)
                           .in_("id", mids).execute()).data or []
     by_id = {r["id"]: r for r in det}
@@ -432,7 +458,8 @@ async def confirm(payload: dict, request: Request):
       if not r:
         continue
       m = {k: v for k, v in r.items()
-           if k not in ("visual_metadata", "lore", "rpg_profile", "miniature_tags")}
+           if k not in ("visual_metadata", "lore", "rpg_profile", "miniature_tags",
+                        "miniature_universes", "miniature_factions")}
       for sub, keys in (("visual_metadata",
                          ("shape", "bioform", "material", "main_color", "secondary_color",
                           "weight_g", "height_mm", "radius_of_base_mm", "scale")),
@@ -451,6 +478,15 @@ async def confirm(payload: dict, request: Request):
         m["faction"] = rp.get("faction")
       m["tags"] = [t.get("tags", {}).get("name")
                    for t in (r.get("miniature_tags") or []) if t.get("tags")]
+      # MB-4: universo/faccion actuales (merge no-vacio pisa; vacio conserva).
+      _mu = r.get("miniature_universes") or []
+      if _mu and isinstance(_mu[0].get("universes"), dict):
+        m["universe"] = _mu[0]["universes"].get("name")
+        m["universe_id"] = _mu[0]["universes"].get("id")
+      _mf = r.get("miniature_factions") or []
+      if _mf and isinstance(_mf[0].get("factions"), dict):
+        m["faction"] = _mf[0]["factions"].get("name") or m.get("faction")
+        m["faction_id"] = _mf[0]["factions"].get("id")
       for k, v in rec.items():
         if v not in (None, "", []):
           m[k] = v
@@ -476,7 +512,10 @@ async def confirm(payload: dict, request: Request):
                        "faction": m.get("faction")})
       tag_names.update(m.get("tags") or [])
       for c in CANON:
-        if c != "name" and rec.get(c) in (None, "", []):
+        # MB-4: universe/faction se evaluan contra el merged (entrante o ya
+        # enlazado); el resto conserva la semantica previa contra rec.
+        _val = m.get(c) if c in ("universe", "faction") else rec.get(c)
+        if c != "name" and _val in (None, "", []):
           report["missing_by_field"][c] = report["missing_by_field"].get(c, 0) + 1
           miss_rows.append({"miniature_id": mid, "field_name": c, "severity": "low",
                             "suggested_question": f"Completar '{c}' de '{name}'"})
@@ -516,6 +555,19 @@ async def confirm(payload: dict, request: Request):
           pairs.append({"miniature_id": mid, "tag_id": tid_by_name[t]})
     if pairs:
       _db._with_retry(lambda s: s.table("miniature_tags").insert(pairs).execute())
+    # MB-4: final = entrante si viene, si no el que ya tenia (merge). Solo
+    # se reemplazan enlaces cuando la fila trae universe/faction nuevos.
+    for mid, slug, rec, name in items:
+      if not (rec.get("universe") or rec.get("faction")):
+        continue
+      r = by_id.get(mid) or {}
+      _mu = (r.get("miniature_universes") or [{}])[0].get("universes") or {}
+      _mf = (r.get("miniature_factions") or [{}])[0].get("factions") or {}
+      _rp = r.get("rpg_profile")
+      if isinstance(_rp, list):
+        _rp = _rp[0] if _rp else {}
+      _link_world(mid, rec.get("universe") or _mu.get("name"),
+                  rec.get("faction") or _mf.get("name") or (_rp or {}).get("faction"))
     try:
       sb.table("missing_fields").delete().in_("miniature_id", mids).eq("status", "open").execute()
     except Exception:

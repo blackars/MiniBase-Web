@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { supabase, hasSupabase, SUPABASE_URL, SUPABASE_KEY } from "../lib/supabase";
 import { toWebP } from "../lib/optimize";
 
@@ -243,6 +243,7 @@ export default function Dashboard() {
   const [q, setQ] = useState("");
   const [apiOk, setApiOk] = useState("checking…");
   const [showForm, setShowForm] = useState(false);
+  const savingRef = useRef(false);
   const [editing, setEditing] = useState<any | null>(null);
   const [form, setForm] = useState<any>(EMPTY);
   const [detail, setDetail] = useState<any | null>(null);
@@ -416,11 +417,16 @@ export default function Dashboard() {
   async function save(e: any) {
     e.preventDefault();
     if (!form.name.trim()) return alert("Name is required");
-    const payload = toPayload(form);
-    const url = editing ? `${API}/api/minis/${editing.id}` : `${API}/api/minis`;
-    const r = await fetch(url, { method: editing ? "PUT" : "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload) });
-    if (!r.ok) { const j = await r.json().catch(() => ({})); return alert("Error saving: " + errText(j, r.status)); }
-    setShowForm(false); reload(q, token, page); loadFacets(token, ftype); loadFieldFacets(token); loadStats(token);
+    // Anti doble envío: un segundo click/Enter no debe duplicar la creación.
+    if (savingRef.current) return;
+    savingRef.current = true;
+    try {
+      const payload = toPayload(form);
+      const url = editing ? `${API}/api/minis/${editing.id}` : `${API}/api/minis`;
+      const r = await fetch(url, { method: editing ? "PUT" : "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(payload) });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); return alert("Error saving: " + errText(j, r.status)); }
+      setShowForm(false); reload(q, token, page); loadFacets(token, ftype); loadFieldFacets(token); loadStats(token);
+    } finally { savingRef.current = false; }
   }
   async function remove(m: any) {
     if (!confirm(`Delete ${m.name}?`)) return;

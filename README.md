@@ -103,7 +103,12 @@ slug, completeness_score, embedding vector(512)) > visual_metadata > images
 (cloudinary_public_id, secure_url, backup_url, phash, 13 vistas canónicas) >
 tags + miniature_tags > lore > rpg_profile (stats JSONB, movement, range) >
 gameplay_usage > data_sources + imports > missing_fields > surveys >
-agent_tasks > table_state` + módulos `scn_*` (escenarios) + `keepalive_heartbeat`.
+agent_tasks > table_state` + módulos `scn_*` (escenarios) + `keepalive_heartbeat`
++ **universos/facciones (MB-4, migración `012`)**: `collections > universes >
+factions (parent_faction_id opcional)` enlazadas a minis por
+`miniature_universes` / `miniature_factions` (`source`, `confidence`; en
+facciones también `role`). Los **tags siguen existiendo para temáticas**
+(Fantasy, Sci-Fi…): ya **no** son la forma de guardar universo/facción.
 
 - `external_key` (de `code_or_reference`) = identidad estable entre importaciones;
   `row_hash` (sha256) detecta filas idénticas para no reescribir.
@@ -165,7 +170,8 @@ Requisitos: Python 3.11+, Node 18+, proyecto Supabase Free, cuenta Cloudinary.
    `002_enable_rls.sql`, `003_paquete_editor.sql`, `004_bulk_keys.sql`,
    `005_token_scenery.sql` (o `005_scenarios_fase1.sql` según rama),
    `006_scenario_grid.sql`, `007_scenarios_modulos.sql`, `008_keepalive.sql`,
-   `009_campos_ia.sql`, `010_embeddings.sql`, `011_search.sql`, `013_table_state_v2.sql`.
+   `009_campos_ia.sql`, `010_embeddings.sql`, `011_search.sql`, `012_universes_factions.sql`,
+   `013_table_state_v2.sql`.
 3. Bootstrap (crea usuario auth + `public.users` + `Mi colección`):
    `python api/scripts/bootstrap_supabase.py tu@email.com`
 4. Carga masiva del Excel real: `python api/scripts/bulk_upsert_excel.py archivo.xlsx`
@@ -199,9 +205,12 @@ repo privado o la variante Drive con service account.
 
 | Método | Ruta | Qué hace |
 |---|---|---|
-| GET | `/api/minis` | Lista con `q, type, tag/tags, page, page_size` + 11 filtros |
+| GET | `/api/minis` | Lista con `q, type, tag/tags, universe_id, faction_id, page, page_size` + 11 filtros |
 | POST / PUT / DELETE | `/api/minis`, `/api/minis/{id}` | CRUD (JWT requerido, 401 sin login, 403 si no es tuya) |
 | GET | `/api/minis/facets/tags`, `/api/minis/facets/fields` | Facetas con conteos |
+| GET/POST, GET/PATCH/DELETE | `/api/universes`, `/api/universes/{id}` | CRUD universos (MB-4; auth + tu colección) |
+| GET/POST, GET/PATCH/DELETE | `/api/factions`, `/api/factions/{id}` | CRUD facciones (MB-4; auth + tu colección) |
+| GET | `/api/facets/universes`, `/api/facets/factions` | Facetas MB-4 con conteos (alias bajo `/api/minis/facets/…`) |
 | GET | `/api/minis/{id}/dataset` | Multi-vista + phash + embedding (dataset CV/DM) |
 | POST | `/api/minis/{id}/images/sign` | Firma Cloudinary (`public_id` esperado) |
 | POST | `/api/imports/excel/direct` | Carga masiva directa (multipart + `mapping` JSON) |
@@ -248,6 +257,49 @@ item: `mini_id`, `name`, `type`, `tags`, `snippet`, `cover_url`, `score`,
 
 Tests (sin red ni credenciales, con fakes de Supabase):
 `cd api && python -m pytest -q` (instala antes `pip install -r requirements-dev.txt`).
+### Universos y facciones — MB-4 (migración `012_universes_factions.sql`)
+
+Universo y facción son **entidades de primera clase**, no tags:
+
+- **Tablas**: `universes` (por `collection_id`, `unique(collection_id, slug)`),
+  `factions` (por `universe_id`, jerarquía con `parent_faction_id`, `color`),
+  `miniature_universes` y `miniature_factions` (enlaces con `source`/
+  `confidence`, y `role` en facciones). RLS análoga a `miniatures`: solo el
+  dueño de la colección ve y edita. Trigger `updated_at` en ambas entidades.
+- **Fuente de verdad**: `miniature_factions`. `rpg_profile.faction` se sigue
+  escribiendo como string por compatibilidad con clientes viejos, pero la
+  API y el dataset leen las entidades.
+- **Excel/CSV**: columnas `Universo`/`Universe` y `Faccion`/`Faction` mapean
+  a los grupos `mundo.universe` / `mundo.faction` (grupo nuevo en la
+  clasificación de campos) y **ya no caen a tags**. Al importar se hace
+  upsert por slug dentro de tu colección y se crean los enlaces; reimportar
+  es idempotente. Ejemplo de hoja:
+
+  | Nombre | Universo | Faction | Tags |
+  |---|---|---|---|
+  | Guerrero Uno | Reinos Olvidados | Elfos del Bosque | Fantasy, Heroe |
+
+  En el ejemplo, `Fantasy`/`Heroe` son tags; `Reinos Olvidados` es un
+  universo y `Elfos del Bosque` una facción suya. Si una fila trae solo
+  `Faccion`, la facción cuelga del universo reserva **«Sin universo»**
+  (`sin-universo`) creado por colección — decisión documentada en
+  `api/services/world.py`: así el `unique(universe_id, slug)` funciona
+  (los NULL nunca colisionan en Postgres) sin mezclar usuarios.
+- **Minis**: `MiniIn` acepta `universe`/`faction` (strings, upsert por slug)
+  y/o `universe_id`/`faction_id` (el id manda). Crear/editar/importar
+  resuelve y enlaza; los filtros `GET /api/minis?universe_id=&faction_id=`
+  (también aceptan slug) filtran por los enlaces. `GET /api/minis/{id}/dataset`
+  incluye `universe` y `factions` como **objetos**.
+- **Slug**: `slugify` estable en alta por API; en colisión, sufijo `-v2`,
+  `-v3`… Renombrar conserva el slug salvo que se pida otro explícitamente.
+  (Importar no usa sufijación: mismo nombre = misma fila.)
+- **Backfill de tags viejos**: no se convierte nada automáticamente. El
+  humano declara el mapping y corre
+  `python api/scripts/backfill_universes_factions.py --mapping mapping.csv --dry-run`
+  (informe sin escrituras) y sin `--dry-run` para aplicar. CSV con columnas
+  `tag,kind,parent` (`kind` = `universe`|`faction`|`tag`; `parent` = universo
+  de la facción). Los tags y `miniature_tags` **no se borran**: quitar el tag
+  tras confirmar el enlace es un paso manual aparte.
 
 
 ### Estado de mesa — MB-3 (migración `013_table_state_v2.sql`)
@@ -298,6 +350,41 @@ memoria **keyed por colección**, `api/routers/table.py`).
 > **Ojo**: `MINIBASE_TOKEN` debe ser un **JWT válido de Supabase Auth del
 > dueño de la colección**; un token inventado devuelve `401`. Tests:
 > `api/tests/test_table_state.py`.
+
+### Búsqueda híbrida — `GET /api/agent/search`
+
+Busca **solo en la colección del usuario del Bearer** (con Supabase configurado
+sin token válido devuelve `401`; el `collection_id` del query string se ignora
+como fuente de verdad). Sin Supabase configurado cae a `demo-local`
+(`DEMO_STORE`/`SEEDS`) para desarrollo local.
+
+Flujo: texto (ilike en `name`/`slug` + `lore.story`/`character_origin`, más
+suplemento normalizado en Python para aliases y tildes — el ilike de Postgres
+no quita tildes), vector (embedding de la query vía `services/embeddings.py` +
+RPC `match_miniatures` de `011_search.sql`, similitud ≥ 0.25) y fusión
+**Reciprocal Rank Fusion** (`score = Σ 1/(60+rank)`), deduplicando por mini y
+recuperando las filas completas en una query (`sb_get_minis_by_ids`). Nunca se
+devuelve el vector crudo. Query vacía: favoritas primero, luego recientes.
+
+| Parámetro | Defecto | Nota |
+|---|---|---|
+| `query` | `""` | Vacía = destacadas/recientes de tu colección |
+| `limit` / `offset` | `12` / `0` | `limit` acotado a 50 |
+| `type`, `size_category`, `paint_status`, `grid_cells` | — | Filtros exactos sobre `miniatures` |
+| `tags` (o `tag`) | — | Lista separada por comas (lógica O) |
+| `universe_id`, `faction_id` | — | MB-4: ids/slugs de `universes`/`factions` si la fila trae enlaces; compat: strings viejos siguen mapeando a `rpg_profile.system`/`faction` |
+
+Respuesta: `query`, `items[]`, `total`, `mode`, `degraded`, `took_ms`. Cada
+item: `mini_id`, `name`, `type`, `tags`, `snippet`, `cover_url`, `score`,
+`match` (`text`|`vector`|`hybrid`), `completeness_score`.
+
+- `mode="hybrid"`, `degraded=false`: hay candidatos vectoriales.
+- `mode="text"`, `degraded=true`: sin módulo/proveedor de embeddings, sin RPC
+  (migración 011 no aplicada) o colección aún sin vectores → 200 solo texto.
+- `mode="demo-local"`: Supabase no configurado en este entorno.
+
+Tests (sin red ni credenciales, con fakes de Supabase):
+`cd api && python -m pytest -q` (instala antes `pip install -r requirements-dev.txt`).
 
 ## Despliegue
 
