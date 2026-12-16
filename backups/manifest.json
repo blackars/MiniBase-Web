@@ -1,16 +1,16 @@
 {
-  "fecha_utc": "2026-12-13",
-  "generado_utc": "2026-12-13T22:55:30.891813+00:00",
+  "fecha_utc": "2026-12-16",
+  "generado_utc": "2026-12-16T18:03:30.378970+00:00",
   "tablas": {
     "collections": 1,
-    "miniatures": 709,
-    "visual_metadata": 709,
+    "miniatures": 710,
+    "visual_metadata": 710,
     "images": 1,
-    "lore": 709,
+    "lore": 710,
     "tags": 25,
     "miniature_tags": 642,
     "rpg_profile": 0,
-    "gameplay_usage": 2,
+    "gameplay_usage": 3,
     "data_sources": 0,
     "imports": 15,
     "missing_fields": 9719,
@@ -20,7 +20,7 @@
     "table_state": 0,
     "keepalive_heartbeat": 1
   },
-  "total_filas": 12539,
+  "total_filas": 12543,
   "nota_embedding": "miniatures.embedding excluido a proposito (vector 512)",
-  "xlsx": "MiniBase_2026-12-13.xlsx"
+  "xlsx": "MiniBase_2026-12-16.xlsx"
 }
